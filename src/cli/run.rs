@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::core::doc::Doc;
 use crate::core::sink::{AnsiSink, PlainSink, Sink};
 use crate::core::traverse;
-use crate::formats::{self, Format, ParseOpts};
+use crate::formats::{self, Format, Options};
 use crate::query::{self, print};
 use crate::render::{RenderOpts, Style, theme};
 
@@ -20,8 +20,10 @@ const USAGE: &str = "\
 dq - jq for many formats (M3: the v1 query language)
 
 usage:
-  dq fmt     [--from F] [--color WHEN] [--minify | --indent N] [FILE... | -]
-  dq query   [--from F] [--color WHEN] [-r | --raw] EXPR [FILE... | -]
+  dq fmt     [--from F] [--color WHEN] [--delim C] [--no-header]
+             [--minify | --indent N] [FILE... | -]
+  dq query   [--from F] [--color WHEN] [--delim C] [--no-header]
+             [-r | --raw] EXPR [FILE... | -]
   dq hl      [--from F] [--color WHEN] [FILE... | -]
   dq formats
   dq --help | --version
@@ -29,6 +31,9 @@ usage:
 WHEN is auto (default), always or never. FILE '-' or no FILE reads standard
 input. The format comes from --from, else the file extension, else from the
 input itself.
+
+--delim C and --no-header are csv/tsv only: C is the single-byte field
+separator (use $'\\t' for a tab) and --no-header treats the first row as data.
 
 EXPR is a jq-like path: .name, .\"key\", [\"key\"], [], [i], .*, .., ..name,
 @attr and [path op lit], with stages joined by '|'. Comparisons are
@@ -106,7 +111,11 @@ struct Loaded {
 
 /// Read one input, decode it, pick a format, parse. The returned exit code on
 /// failure is the one the caller should propagate.
-fn load_document(input: &str, forced: Option<&'static dyn Format>) -> Result<Loaded, i32> {
+fn load_document(
+    input: &str,
+    forced: Option<&'static dyn Format>,
+    opts: &Options,
+) -> Result<Loaded, i32> {
     let label = label_for(input);
     let bytes = match read_bytes(input) {
         Ok(bytes) => bytes,
@@ -123,7 +132,11 @@ fn load_document(input: &str, forced: Option<&'static dyn Format>) -> Result<Loa
         }
     };
     let format = forced.unwrap_or_else(|| detect_for(input, text.as_bytes()));
-    match format.parse(&text, &ParseOpts::default()) {
+    let mut opts = *opts;
+    if opts.delim.is_none() && format.name() == "csv" && has_extension(input, "tsv") {
+        opts.delim = Some(b'\t');
+    }
+    match format.parse(&text, &opts) {
         Ok(doc) => Ok(Loaded {
             doc,
             format,
@@ -134,6 +147,14 @@ fn load_document(input: &str, forced: Option<&'static dyn Format>) -> Result<Loa
             Err(EXIT_PARSE)
         }
     }
+}
+
+fn has_extension(input: &str, wanted: &str) -> bool {
+    input != "-"
+        && Path::new(input)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case(wanted))
 }
 
 fn read_bytes(input: &str) -> io::Result<Vec<u8>> {
@@ -178,6 +199,28 @@ fn parse_color(value: &str) -> Result<ColorChoice, String> {
         .ok_or_else(|| format!("--color needs auto, always or never, not '{value}'"))
 }
 
+/// Parse `--delim`: one printable ASCII byte, a literal tab, or the two-letter
+/// escape `\t` for a tab. Quotes are rejected because RFC 4180 uses them for
+/// field quoting.
+fn parse_delim(value: &str) -> Result<u8, String> {
+    let byte = if value == "\\t" {
+        b'\t'
+    } else if value.len() == 1 {
+        value.as_bytes()[0]
+    } else {
+        return Err(format!("--delim needs a single byte, not '{value}'"));
+    };
+    if byte == b'"' {
+        return Err("--delim cannot be a double quote".to_string());
+    }
+    if byte != b'\t' && !(0x20..=0x7e).contains(&byte) {
+        return Err(format!(
+            "--delim needs a printable ASCII character, not '{value}'"
+        ));
+    }
+    Ok(byte)
+}
+
 fn inputs(files: Vec<String>) -> Vec<String> {
     if files.is_empty() {
         vec!["-".to_string()]
@@ -191,6 +234,7 @@ fn cmd_fmt(args: &[String]) -> i32 {
     let mut color = ColorChoice::Auto;
     let mut minify = false;
     let mut indent: Option<usize> = None;
+    let mut options = Options::default();
     let mut files: Vec<String> = Vec::new();
     let mut rest_is_file = false;
     let mut index = 0;
@@ -231,6 +275,24 @@ fn cmd_fmt(args: &[String]) -> i32 {
                 Ok(choice) => color = choice,
                 Err(err) => return usage_error(&err),
             }
+        } else if arg == "--delim" {
+            match args.get(index + 1) {
+                Some(value) => match parse_delim(value) {
+                    Ok(byte) => {
+                        options.delim = Some(byte);
+                        index += 1;
+                    }
+                    Err(err) => return usage_error(&err),
+                },
+                None => return usage_error("--delim needs a character"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--delim=") {
+            match parse_delim(value) {
+                Ok(byte) => options.delim = Some(byte),
+                Err(err) => return usage_error(&err),
+            }
+        } else if arg == "--no-header" {
+            options.no_header = true;
         } else if arg == "--minify" {
             if indent.is_some() {
                 return usage_error("--minify conflicts with --indent");
@@ -283,7 +345,7 @@ fn cmd_fmt(args: &[String]) -> i32 {
     let mut out = stdout.lock();
     let color = color.enabled();
     for input in &inputs(files) {
-        let Loaded { doc, format, .. } = match load_document(input, forced) {
+        let Loaded { doc, format, .. } = match load_document(input, forced, &options) {
             Ok(loaded) => loaded,
             Err(code) => return code,
         };
@@ -316,6 +378,7 @@ fn cmd_query(args: &[String]) -> i32 {
     let mut from: Option<String> = None;
     let mut color = ColorChoice::Auto;
     let mut raw = false;
+    let mut options = Options::default();
     let mut files: Vec<String> = Vec::new();
     let mut expr: Option<String> = None;
     let mut rest_is_file = false;
@@ -358,6 +421,24 @@ fn cmd_query(args: &[String]) -> i32 {
                 Ok(choice) => color = choice,
                 Err(err) => return usage_error(&err),
             }
+        } else if arg == "--delim" {
+            match args.get(index + 1) {
+                Some(value) => match parse_delim(value) {
+                    Ok(byte) => {
+                        options.delim = Some(byte);
+                        index += 1;
+                    }
+                    Err(err) => return usage_error(&err),
+                },
+                None => return usage_error("--delim needs a character"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--delim=") {
+            match parse_delim(value) {
+                Ok(byte) => options.delim = Some(byte),
+                Err(err) => return usage_error(&err),
+            }
+        } else if arg == "--no-header" {
+            options.no_header = true;
         } else if arg == "-r" || arg == "--raw" {
             raw = true;
         } else if arg == "-" {
@@ -392,7 +473,7 @@ fn cmd_query(args: &[String]) -> i32 {
     let mut total = 0_usize;
     let color = color.enabled();
     for input in &inputs(files) {
-        let Loaded { doc, .. } = match load_document(input, forced) {
+        let Loaded { doc, .. } = match load_document(input, forced, &options) {
             Ok(loaded) => loaded,
             Err(code) => return code,
         };
@@ -490,7 +571,7 @@ fn cmd_hl(args: &[String]) -> i32 {
     let mut out = stdout.lock();
     let color = color.enabled();
     for input in &inputs(files) {
-        let Loaded { doc, format, raw } = match load_document(input, forced) {
+        let Loaded { doc, format, raw } = match load_document(input, forced, &Options::default()) {
             Ok(loaded) => loaded,
             Err(code) => return code,
         };

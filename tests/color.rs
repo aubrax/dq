@@ -142,7 +142,7 @@ fn formats_lists_every_registered_format() {
     assert_eq!(code(&output), 0);
     assert_eq!(
         stdout(&output),
-        "html - .html,.htm\njson - .json\ntoml - .toml\nxml - .xml,.svg,.xhtml\nyaml yml .yaml,.yml\n"
+        "csv - .csv,.tsv\nhtml - .html,.htm\nini - .ini,.cfg\njson - .json\ntoml - .toml\nxml - .xml,.svg,.xhtml\nyaml yml .yaml,.yml\n"
     );
 }
 

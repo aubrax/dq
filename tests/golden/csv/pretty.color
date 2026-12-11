@@ -1,0 +1,5 @@
+[1m[36mname[0m,[1m[36mrole[0m,[1m[36mnote[0m
+[32mada[0m,[32madmin[0m,[32m"comma, ""quoted"" and a newline
+inside"[0m
+[32mbob[0m,[32muser[0m,[32m""[0m
+[32mcarol[0m,[32m"ops, on-call"[0m,[32mplain[0m

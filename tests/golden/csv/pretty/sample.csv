@@ -1,0 +1,5 @@
+name,role,note
+ada,admin,"comma, ""quoted"" and a newline
+inside"
+bob,user,""
+carol,"ops, on-call",plain

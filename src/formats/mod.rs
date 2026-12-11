@@ -3,7 +3,9 @@
 //! Adding a format means writing its module and appending one reference to the
 //! `FORMATS` array; nothing else in the crate changes.
 
+pub mod csv;
 pub mod html;
+pub mod ini;
 pub mod json;
 pub mod toml;
 pub mod xml;
@@ -38,9 +40,23 @@ impl Default for Sniff {
     }
 }
 
-/// Parser knobs; empty until a format needs one.
+/// Parser knobs shared by every format.
+///
+/// Most formats ignore both fields. CSV/TSV reads [`Options::delim`] as the
+/// field separator (`None` means the format default, a comma) and
+/// [`Options::no_header`] to treat the first row as data instead of a header
+/// row. The command line exposes them as `--delim C` and `--no-header`.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ParseOpts {}
+pub struct Options {
+    /// Field separator for CSV/TSV; `None` uses the format default.
+    pub delim: Option<u8>,
+    /// Treat the first CSV/TSV row as data instead of a header.
+    pub no_header: bool,
+}
+
+/// The parser-option type named by the [`Format`] trait. Formats that need no
+/// options keep the name they have always used.
+pub type ParseOpts = Options;
 
 /// One document format.
 pub trait Format: Send + Sync {
@@ -75,7 +91,9 @@ static XML: xml::Xml = xml::Xml;
 static HTML: html::Html = html::Html;
 static TOML: toml::Toml = toml::Toml;
 static YAML: yaml::Yaml = yaml::Yaml;
-static FORMATS: [&'static dyn Format; 5] = [&JSON, &XML, &HTML, &TOML, &YAML];
+static CSV: csv::Csv = csv::Csv;
+static INI: ini::Ini = ini::Ini;
+static FORMATS: [&'static dyn Format; 7] = [&JSON, &XML, &HTML, &TOML, &YAML, &CSV, &INI];
 
 /// Every registered format.
 pub fn formats() -> &'static [&'static dyn Format] {
@@ -122,8 +140,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_knows_json_xml_html_toml_and_yaml() {
-        assert_eq!(formats().len(), 5);
+    fn registry_knows_every_format() {
+        assert_eq!(formats().len(), 7);
         assert_eq!(by_name("json").map(|format| format.name()), Some("json"));
         assert_eq!(by_name("JSON").map(|format| format.name()), Some("json"));
         assert_eq!(by_name("xml").map(|format| format.name()), Some("xml"));
@@ -131,6 +149,8 @@ mod tests {
         assert_eq!(by_name("toml").map(|format| format.name()), Some("toml"));
         assert_eq!(by_name("yaml").map(|format| format.name()), Some("yaml"));
         assert_eq!(by_name("yml").map(|format| format.name()), Some("yaml"));
+        assert_eq!(by_name("csv").map(|format| format.name()), Some("csv"));
+        assert_eq!(by_name("ini").map(|format| format.name()), Some("ini"));
     }
 
     #[test]
@@ -162,6 +182,22 @@ mod tests {
         assert_eq!(
             detect(Some(Path::new("doc.yml")), b"not yaml").map(|format| format.name()),
             Some("yaml")
+        );
+        assert_eq!(
+            detect(Some(Path::new("doc.csv")), b"not csv").map(|format| format.name()),
+            Some("csv")
+        );
+        assert_eq!(
+            detect(Some(Path::new("doc.tsv")), b"not csv").map(|format| format.name()),
+            Some("csv")
+        );
+        assert_eq!(
+            detect(Some(Path::new("doc.ini")), b"not ini").map(|format| format.name()),
+            Some("ini")
+        );
+        assert_eq!(
+            detect(Some(Path::new("doc.cfg")), b"not ini").map(|format| format.name()),
+            Some("ini")
         );
         assert_eq!(
             detect(None, b"---\na: 1").map(|format| format.name()),

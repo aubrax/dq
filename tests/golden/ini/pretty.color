@@ -1,0 +1,15 @@
+[2m[36m# global settings[0m
+[1m[36mname[0m = [32mdq[0m
+[1m[36mversion[0m = [32m0.1[0m
+[1m[36mempty[0m =
+[2m[36m; server settings[0m
+
+[[1m[36mserver[0m]
+[1m[36mhost[0m = [32mlocalhost[0m
+[1m[36mport[0m = [32m8080[0m
+[1m[36menabled[0m = [32mtrue[0m
+
+[[1m[36mpaths[0m]
+[1m[36mroot[0m = [32m/srv/app[0m
+[1m[36mlog[0m = [32m/var/log/dq.log[0m
+[1m[36mmulti[0m = [32m"a ; b"[0m [2m[36m; trailing comment[0m
