@@ -1,0 +1,322 @@
+//! Hand-written command line: two commands, explicit exit codes.
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use crate::core::doc::Doc;
+use crate::core::sink::PlainSink;
+use crate::formats::{self, Format, ParseOpts};
+use crate::query::{eval, print};
+use crate::render::{RenderOpts, Style};
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_USAGE: i32 = 1;
+pub const EXIT_PARSE: i32 = 2;
+pub const EXIT_EMPTY: i32 = 3;
+pub const EXIT_IO: i32 = 4;
+
+const USAGE: &str = "\
+dq - jq for many formats (M1: JSON)
+
+usage:
+  dq fmt   [--from F] [--minify | --indent N] [FILE... | -]
+  dq query [--from F] [-r | --raw] EXPR [FILE... | -]
+  dq --help | --version
+
+FILE '-' or no FILE reads standard input. The format comes from --from, else
+the file extension, else from the input itself.
+
+exit codes: 0 ok, 1 usage, 2 parse error, 3 empty query result, 4 I/O error";
+
+/// Entry point: dispatch on the command and turn the result into an exit code.
+pub fn run<I: IntoIterator<Item = String>>(args: I) -> i32 {
+    let args: Vec<String> = args.into_iter().collect();
+    let Some((command, rest)) = args.split_first() else {
+        return usage_error("no command given");
+    };
+    match command.as_str() {
+        "-h" | "--help" => {
+            println!("{USAGE}");
+            EXIT_OK
+        }
+        "-V" | "--version" => {
+            println!("dq {}", env!("CARGO_PKG_VERSION"));
+            EXIT_OK
+        }
+        "fmt" => cmd_fmt(rest),
+        "query" => cmd_query(rest),
+        other if other.starts_with('-') => usage_error(&format!("unknown option '{other}'")),
+        other => usage_error(&format!("unknown command '{other}'")),
+    }
+}
+
+fn usage_error(message: &str) -> i32 {
+    eprintln!("dq: {message}");
+    eprintln!();
+    eprintln!("{USAGE}");
+    EXIT_USAGE
+}
+
+struct Loaded {
+    doc: Doc,
+    format: &'static dyn Format,
+}
+
+/// Read one input, decode it, pick a format, parse. The returned exit code on
+/// failure is the one the caller should propagate.
+fn load_document(input: &str, forced: Option<&'static dyn Format>) -> Result<Loaded, i32> {
+    let label = label_for(input);
+    let bytes = match read_bytes(input) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("dq: {label}: {err}");
+            return Err(EXIT_IO);
+        }
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            eprintln!("dq: {label}: input is not valid UTF-8");
+            return Err(EXIT_PARSE);
+        }
+    };
+    let format = forced.unwrap_or_else(|| detect_for(input, text.as_bytes()));
+    match format.parse(&text, &ParseOpts::default()) {
+        Ok(doc) => Ok(Loaded { doc, format }),
+        Err(err) => {
+            eprintln!("dq: {label}: {err}");
+            Err(EXIT_PARSE)
+        }
+    }
+}
+
+fn read_bytes(input: &str) -> io::Result<Vec<u8>> {
+    if input == "-" {
+        let mut buf = Vec::new();
+        io::stdin().lock().read_to_end(&mut buf)?;
+        Ok(buf)
+    } else {
+        std::fs::read(input)
+    }
+}
+
+fn label_for(input: &str) -> String {
+    if input == "-" {
+        "<stdin>".to_string()
+    } else {
+        input.to_string()
+    }
+}
+
+fn detect_for(input: &str, bytes: &[u8]) -> &'static dyn Format {
+    let path = (input != "-").then(|| Path::new(input));
+    let head = &bytes[..bytes.len().min(4096)];
+    formats::detect(path, head).unwrap_or(formats::formats()[0])
+}
+
+fn resolve_format(name: Option<&str>) -> Result<Option<&'static dyn Format>, String> {
+    match name {
+        Some(name) => formats::by_name(name)
+            .map(Some)
+            .ok_or_else(|| format!("unknown format '{name}'")),
+        None => Ok(None),
+    }
+}
+
+fn inputs(files: Vec<String>) -> Vec<String> {
+    if files.is_empty() {
+        vec!["-".to_string()]
+    } else {
+        files
+    }
+}
+
+fn cmd_fmt(args: &[String]) -> i32 {
+    let mut from: Option<String> = None;
+    let mut minify = false;
+    let mut indent: Option<usize> = None;
+    let mut files: Vec<String> = Vec::new();
+    let mut rest_is_file = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if rest_is_file {
+            files.push(arg.to_string());
+        } else if arg == "--" {
+            rest_is_file = true;
+        } else if arg == "-" {
+            files.push(arg.to_string());
+        } else if arg == "-h" || arg == "--help" {
+            println!("{USAGE}");
+            return EXIT_OK;
+        } else if arg == "--from" {
+            match args.get(index + 1) {
+                Some(value) => {
+                    from = Some(value.clone());
+                    index += 1;
+                }
+                None => return usage_error("--from needs a format name"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--from=") {
+            from = Some(value.to_string());
+        } else if arg == "--minify" {
+            if indent.is_some() {
+                return usage_error("--minify conflicts with --indent");
+            }
+            minify = true;
+        } else if arg == "--indent" {
+            match args.get(index + 1).map(|value| value.parse::<usize>()) {
+                Some(Ok(value)) => {
+                    if minify {
+                        return usage_error("--indent conflicts with --minify");
+                    }
+                    indent = Some(value);
+                    index += 1;
+                }
+                Some(Err(_)) => return usage_error("--indent needs a non-negative integer"),
+                None => return usage_error("--indent needs a value"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--indent=") {
+            match value.parse::<usize>() {
+                Ok(value) => {
+                    if minify {
+                        return usage_error("--indent conflicts with --minify");
+                    }
+                    indent = Some(value);
+                }
+                Err(_) => return usage_error("--indent needs a non-negative integer"),
+            }
+        } else if arg.starts_with('-') {
+            return usage_error(&format!("unknown option '{arg}'"));
+        } else {
+            files.push(arg.to_string());
+        }
+        index += 1;
+    }
+
+    let style = if minify {
+        Style::Minify
+    } else {
+        Style::Pretty {
+            indent: indent.unwrap_or(2),
+        }
+    };
+    let opts = RenderOpts { style };
+    let forced = match resolve_format(from.as_deref()) {
+        Ok(format) => format,
+        Err(err) => return usage_error(&err),
+    };
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    for input in &inputs(files) {
+        let Loaded { doc, format } = match load_document(input, forced) {
+            Ok(loaded) => loaded,
+            Err(code) => return code,
+        };
+        let mut sink = PlainSink::new();
+        if let Err(err) = format.render(&doc, &opts, &mut sink) {
+            eprintln!("dq: {}: {err}", label_for(input));
+            return EXIT_IO;
+        }
+        let mut text = sink.into_string();
+        text.push('\n');
+        if let Err(err) = out.write_all(text.as_bytes()) {
+            eprintln!("dq: {err}");
+            return EXIT_IO;
+        }
+    }
+    if let Err(err) = out.flush() {
+        eprintln!("dq: {err}");
+        return EXIT_IO;
+    }
+    EXIT_OK
+}
+
+fn cmd_query(args: &[String]) -> i32 {
+    let mut from: Option<String> = None;
+    let mut raw = false;
+    let mut files: Vec<String> = Vec::new();
+    let mut expr: Option<String> = None;
+    let mut rest_is_file = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if rest_is_file {
+            if expr.is_none() {
+                return usage_error("query needs an expression");
+            }
+            files.push(arg.to_string());
+        } else if arg == "--" {
+            rest_is_file = true;
+        } else if arg == "-h" || arg == "--help" {
+            println!("{USAGE}");
+            return EXIT_OK;
+        } else if arg == "--from" {
+            match args.get(index + 1) {
+                Some(value) => {
+                    from = Some(value.clone());
+                    index += 1;
+                }
+                None => return usage_error("--from needs a format name"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--from=") {
+            from = Some(value.to_string());
+        } else if arg == "-r" || arg == "--raw" {
+            raw = true;
+        } else if arg == "-" {
+            if expr.is_none() {
+                return usage_error("query needs an expression");
+            }
+            files.push(arg.to_string());
+        } else if arg.starts_with('-') {
+            return usage_error(&format!("unknown option '{arg}'"));
+        } else if expr.is_none() {
+            expr = Some(arg.to_string());
+        } else {
+            files.push(arg.to_string());
+        }
+        index += 1;
+    }
+
+    let Some(expr) = expr else {
+        return usage_error("query needs an expression");
+    };
+    let program = match eval::parse(&expr) {
+        Ok(program) => program,
+        Err(err) => return usage_error(&err.to_string()),
+    };
+    let forced = match resolve_format(from.as_deref()) {
+        Ok(format) => format,
+        Err(err) => return usage_error(&err),
+    };
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut total = 0_usize;
+    for input in &inputs(files) {
+        let Loaded { doc, .. } = match load_document(input, forced) {
+            Ok(loaded) => loaded,
+            Err(code) => return code,
+        };
+        for id in eval::eval(&doc, &program) {
+            total += 1;
+            let mut sink = PlainSink::new();
+            if let Err(err) = print::write_result(&doc, id, raw, &mut sink) {
+                eprintln!("dq: {}: {err}", label_for(input));
+                return EXIT_IO;
+            }
+            let mut line = sink.into_string();
+            line.push('\n');
+            if let Err(err) = out.write_all(line.as_bytes()) {
+                eprintln!("dq: {err}");
+                return EXIT_IO;
+            }
+        }
+    }
+    if let Err(err) = out.flush() {
+        eprintln!("dq: {err}");
+        return EXIT_IO;
+    }
+    if total == 0 { EXIT_EMPTY } else { EXIT_OK }
+}
