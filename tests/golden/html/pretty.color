@@ -1,0 +1,14 @@
+[34m<!doctype html>[0m
+<[1m[34mhtml[0m [33mlang[0m=[32m"en"[0m>
+  <[1m[34mhead[0m>
+    <[1m[34mtitle[0m>dq &amp; html</[1m[34mtitle[0m>
+  </[1m[34mhead[0m>
+  <[1m[34mbody[0m>
+    [2m[36m<!-- note -->[0m
+    <[1m[34mp[0m [33mid[0m=[32m"p1"[0m>[32mone &lt; two[0m<[1m[34mbr[0m>[32mnext[0m</[1m[34mp[0m>
+    <[1m[34mimg[0m [33msrc[0m=[32m"a.png"[0m [33malt[0m=[32m"a &amp; b"[0m>
+    <[1m[34minput[0m [33mdisabled[0m>
+    <[1m[34mscript[0m>if (a < b) {}</[1m[34mscript[0m>
+    <[1m[34mpre[0m>[32mx  y[0m</[1m[34mpre[0m>
+  </[1m[34mbody[0m>
+</[1m[34mhtml[0m>

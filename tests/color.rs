@@ -137,10 +137,13 @@ fn hl_always_colours_without_changing_the_text() {
 }
 
 #[test]
-fn formats_lists_json_with_placeholder_columns() {
+fn formats_lists_every_registered_format() {
     let output = run(&["formats"]);
     assert_eq!(code(&output), 0);
-    assert_eq!(stdout(&output), "json - .json\n");
+    assert_eq!(
+        stdout(&output),
+        "html - .html,.htm\njson - .json\nxml - .xml,.svg,.xhtml\n"
+    );
 }
 
 #[test]

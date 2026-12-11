@@ -1,0 +1,6 @@
+<catalog id="c1">
+  <root id="r1">
+    <item id="a" name="alpha">one</item>
+    <item id="b" name="beta">two</item>
+  </root>
+</catalog>

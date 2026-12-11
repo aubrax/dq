@@ -3,7 +3,9 @@
 //! Adding a format means writing its module and appending one reference to the
 //! `FORMATS` array; nothing else in the crate changes.
 
+pub mod html;
 pub mod json;
+pub mod xml;
 
 use std::path::Path;
 
@@ -67,7 +69,9 @@ pub trait Format: Send + Sync {
 }
 
 static JSON: json::Json = json::Json;
-static FORMATS: [&'static dyn Format; 1] = [&JSON];
+static XML: xml::Xml = xml::Xml;
+static HTML: html::Html = html::Html;
+static FORMATS: [&'static dyn Format; 3] = [&JSON, &XML, &HTML];
 
 /// Every registered format.
 pub fn formats() -> &'static [&'static dyn Format] {
@@ -114,10 +118,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_knows_json_only() {
-        assert_eq!(formats().len(), 1);
+    fn registry_knows_json_xml_and_html() {
+        assert_eq!(formats().len(), 3);
         assert_eq!(by_name("json").map(|format| format.name()), Some("json"));
         assert_eq!(by_name("JSON").map(|format| format.name()), Some("json"));
+        assert_eq!(by_name("xml").map(|format| format.name()), Some("xml"));
+        assert_eq!(by_name("HTML").map(|format| format.name()), Some("html"));
         assert!(by_name("yaml").is_none());
     }
 
@@ -130,6 +136,30 @@ mod tests {
         assert_eq!(
             detect(Some(Path::new("doc.unknown")), b"  \n{\"a\": 1}").map(|format| format.name()),
             Some("json")
+        );
+        assert_eq!(
+            detect(Some(Path::new("doc.svg")), b"not xml").map(|format| format.name()),
+            Some("xml")
+        );
+        assert_eq!(
+            detect(Some(Path::new("doc.htm")), b"not html").map(|format| format.name()),
+            Some("html")
+        );
+        assert_eq!(
+            detect(None, b"<?xml version=\"1.0\"?>\n<root/>").map(|format| format.name()),
+            Some("xml")
+        );
+        assert_eq!(
+            detect(None, b"<!doctype html><html></html>").map(|format| format.name()),
+            Some("html")
+        );
+        assert_eq!(
+            detect(None, b"<div class=\"x\">").map(|format| format.name()),
+            Some("html")
+        );
+        assert_eq!(
+            detect(None, b"<custom-tag/>").map(|format| format.name()),
+            Some("xml")
         );
         assert!(detect(None, b"some words").is_none());
     }

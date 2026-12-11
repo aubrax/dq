@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- sample -->
+<root id="r1" xlink:href="https://example.test/a&amp;b">
+  <item id="a" name="alpha">café &lt; tea</item>
+  <item id="b" name="beta"><![CDATA[x < y && z]]></item>
+  <empty/>
+</root>

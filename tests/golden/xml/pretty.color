@@ -1,0 +1,7 @@
+[34m<?xml version="1.0" encoding="UTF-8"?>[0m
+[2m[36m<!-- sample -->[0m
+<[1m[34mroot[0m [33mid[0m=[32m"r1"[0m [33mxlink:href[0m=[32m"https://example.test/a&amp;b"[0m>
+  <[1m[34mitem[0m [33mid[0m=[32m"a"[0m [33mname[0m=[32m"alpha"[0m>[32mcafé &lt; tea[0m</[1m[34mitem[0m>
+  <[1m[34mitem[0m [33mid[0m=[32m"b"[0m [33mname[0m=[32m"beta"[0m><![CDATA[x < y && z]]></[1m[34mitem[0m>
+  <[1m[34mempty[0m/>
+</[1m[34mroot[0m>
