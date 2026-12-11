@@ -152,7 +152,7 @@ fn from_forces_the_parser() {
     let output = run_with_stdin(&["query", "--from", "json", ".a"], r#"{"a":true}"#);
     assert_eq!(stdout(&output), "true\n");
 
-    let unknown = run(&["query", "--from", "yaml", ".a"]);
+    let unknown = run(&["query", "--from", "nope", ".a"]);
     assert_eq!(code(&unknown), 1);
     assert!(stderr(&unknown).contains("unknown format"));
 }

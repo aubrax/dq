@@ -7,6 +7,7 @@ pub mod html;
 pub mod json;
 pub mod toml;
 pub mod xml;
+pub mod yaml;
 
 use std::path::Path;
 
@@ -73,7 +74,8 @@ static JSON: json::Json = json::Json;
 static XML: xml::Xml = xml::Xml;
 static HTML: html::Html = html::Html;
 static TOML: toml::Toml = toml::Toml;
-static FORMATS: [&'static dyn Format; 4] = [&JSON, &XML, &HTML, &TOML];
+static YAML: yaml::Yaml = yaml::Yaml;
+static FORMATS: [&'static dyn Format; 5] = [&JSON, &XML, &HTML, &TOML, &YAML];
 
 /// Every registered format.
 pub fn formats() -> &'static [&'static dyn Format] {
@@ -120,14 +122,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_knows_json_xml_html_and_toml() {
-        assert_eq!(formats().len(), 4);
+    fn registry_knows_json_xml_html_toml_and_yaml() {
+        assert_eq!(formats().len(), 5);
         assert_eq!(by_name("json").map(|format| format.name()), Some("json"));
         assert_eq!(by_name("JSON").map(|format| format.name()), Some("json"));
         assert_eq!(by_name("xml").map(|format| format.name()), Some("xml"));
         assert_eq!(by_name("HTML").map(|format| format.name()), Some("html"));
         assert_eq!(by_name("toml").map(|format| format.name()), Some("toml"));
-        assert!(by_name("yaml").is_none());
+        assert_eq!(by_name("yaml").map(|format| format.name()), Some("yaml"));
+        assert_eq!(by_name("yml").map(|format| format.name()), Some("yaml"));
     }
 
     #[test]
@@ -151,6 +154,22 @@ mod tests {
         assert_eq!(
             detect(Some(Path::new("doc.toml")), b"not toml").map(|format| format.name()),
             Some("toml")
+        );
+        assert_eq!(
+            detect(Some(Path::new("doc.yaml")), b"not yaml").map(|format| format.name()),
+            Some("yaml")
+        );
+        assert_eq!(
+            detect(Some(Path::new("doc.yml")), b"not yaml").map(|format| format.name()),
+            Some("yaml")
+        );
+        assert_eq!(
+            detect(None, b"---\na: 1").map(|format| format.name()),
+            Some("yaml")
+        );
+        assert_eq!(
+            detect(None, b"host: localhost").map(|format| format.name()),
+            Some("yaml")
         );
         assert_eq!(
             detect(None, b"# note\nname = 1").map(|format| format.name()),

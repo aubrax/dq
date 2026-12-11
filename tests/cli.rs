@@ -211,7 +211,7 @@ fn from_selects_the_format() {
     assert_eq!(code(&forced), 0);
     assert_eq!(stdout(&forced), "{\"a\":1}\n");
 
-    let unknown = run_with_stdin(&["fmt", "--from", "yaml"], b"{}");
+    let unknown = run_with_stdin(&["fmt", "--from", "nope"], b"{}");
     assert_eq!(code(&unknown), 1);
     assert!(stderr(&unknown).contains("unknown format"));
 }

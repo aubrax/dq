@@ -142,7 +142,7 @@ fn formats_lists_every_registered_format() {
     assert_eq!(code(&output), 0);
     assert_eq!(
         stdout(&output),
-        "html - .html,.htm\njson - .json\ntoml - .toml\nxml - .xml,.svg,.xhtml\n"
+        "html - .html,.htm\njson - .json\ntoml - .toml\nxml - .xml,.svg,.xhtml\nyaml yml .yaml,.yml\n"
     );
 }
 
@@ -182,10 +182,10 @@ fn detects_json_from_extension_and_from_stdin() {
 
 #[test]
 fn unknown_from_is_a_usage_error_listing_the_valid_names() {
-    let output = run_with_stdin(&["fmt", "--from", "yaml"], b"{}");
+    let output = run_with_stdin(&["fmt", "--from", "nope"], b"{}");
     assert_eq!(code(&output), 1);
     let message = stderr(&output);
-    assert!(message.contains("unknown format 'yaml'"), "{message:?}");
+    assert!(message.contains("unknown format 'nope'"), "{message:?}");
     assert!(message.contains("valid: json"), "{message:?}");
 }
 
