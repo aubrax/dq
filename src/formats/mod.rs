@@ -2,7 +2,49 @@
 //!
 //! Adding a format means writing its module and appending one reference to the
 //! `FORMATS` array; nothing else in the crate changes.
+//!
+//! # Conversion projections (`dq convert --to`)
+//!
+//! Conversion reads the generic tree, so the rules below are about node kinds,
+//! not about the source format. `Root` means the synthetic document node.
+//!
+//! | node | json | yaml | toml | xml | html | csv | ini |
+//! |------|------|------|------|-----|------|-----|-----|
+//! | `Root`, exactly one child | that child | that child | that child if a `Map` | children inside `--root`; an `Elem` projection directly | doctype + `html/head/body`; an `html` `Elem` projection replaces it | that child if a `Seq` | that child if a `Map` |
+//! | `Root`, children are pairs | object | mapping | table | elements under `--root` | elements under `--root` | error | mapping |
+//! | `Root`, other | array | sequence | error (not a table) | children under `--root` | as xml | error (not a sequence) | error (not a map) |
+//! | `Map` | object, order and duplicate keys kept | mapping | table | one element per key | one element per key | error (unless a row) | section only one level deep |
+//! | `Seq` | array | sequence | array; `Seq` of `Map` is an array of tables | repeated elements named after the parent key, `<item>` at the root | as xml | a row when the root is a `Seq` of `Seq` | error |
+//! | `Pair` | member | entry | entry | key becomes the element name | as xml | field when inside a row `Map` | key/value entry |
+//! | `Scalar` | literal by `Lit` | literal by `Lit` | literal by `Lit` | text content | text content | cell text | value |
+//! | `Elem` | `{"tag":…,"attrs":{…},"children":[…]}` | same shape as JSON | error | renders as itself | renders as itself (void-aware) | error | error |
+//! | `Raw` | JSON string of its text | YAML string | date/time only; other raw tokens error | text content | text content | cell text | value |
+//! | `Comment` | dropped | kept between block items | error | kept | kept | error | kept |
+//!
+//! A target that genuinely cannot express a node returns a `RenderError`
+//! (exit 2) naming the node kind and its `a.b[2]` key path.
+//!
+//! Choices kept stable for goldens:
+//!
+//! * A root with exactly one child projects as that child, so `json` to `json`
+//!   is the identity; a root with several children is an array.
+//! * A `Map` with exactly the `tag`/`attrs`/`children` keys is recognised as
+//!   the inverse of the `Elem` projection and rebuilt as an element. This is
+//!   what makes JSON to XML/HTML and back stable. Such an element is emitted
+//!   directly for XML (no extra `--root` wrapper); when its tag is `html` it
+//!   replaces the synthesized HTML document element.
+//! * XML otherwise wraps its content in `--root` (default `root`).
+//! * HTML otherwise emits
+//!   `<!doctype html><html><head></head><body>…</body></html>`, with a
+//!   `--root` element wrapping the body content.
+//! * An XML/HTML key is used as an element name only when it matches
+//!   `[A-Za-z_][A-Za-z0-9._-]*`; otherwise it becomes `<entry name="key">`.
+//!   Sequence items are named after the parent key, or `<item>` at the root.
+//! * An HTML void element name (`br`, `img`, `meta`, …) with content becomes
+//!   `<entry name="key">` instead, because a void element cannot hold it.
+//! * An empty sequence emits one empty element so the key is not lost.
 
+pub mod convert;
 pub mod csv;
 pub mod html;
 pub mod ini;

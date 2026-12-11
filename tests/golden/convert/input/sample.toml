@@ -1,0 +1,6 @@
+title = "toml sample"
+port = 8080
+
+[server]
+host = "localhost"
+enabled = true

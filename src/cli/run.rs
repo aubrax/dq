@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::core::doc::Doc;
 use crate::core::sink::{AnsiSink, PlainSink, Sink};
 use crate::core::traverse;
+use crate::formats::convert::{self, ConvertOpts};
 use crate::formats::{self, Format, Options};
 use crate::query::{self, print};
 use crate::render::{RenderOpts, Style, theme};
@@ -17,11 +18,13 @@ pub const EXIT_EMPTY: i32 = 3;
 pub const EXIT_IO: i32 = 4;
 
 const USAGE: &str = "\
-dq - jq for many formats (M3: the v1 query language)
+dq - jq for many formats (M8: conversion between formats)
 
 usage:
   dq fmt     [--from F] [--color WHEN] [--delim C] [--no-header]
              [--minify | --indent N] [FILE... | -]
+  dq convert --to F [--from F] [--color WHEN] [--root NAME]
+             [--delim C] [--no-header] [--minify | --indent N] [FILE... | -]
   dq query   [--from F] [--color WHEN] [--delim C] [--no-header]
              [-r | --raw] EXPR [FILE... | -]
   dq hl      [--from F] [--color WHEN] [FILE... | -]
@@ -30,16 +33,20 @@ usage:
 
 WHEN is auto (default), always or never. FILE '-' or no FILE reads standard
 input. The format comes from --from, else the file extension, else from the
-input itself.
+input itself. convert requires --to; it never guesses the target format.
 
 --delim C and --no-header are csv/tsv only: C is the single-byte field
-separator (use $'\\t' for a tab) and --no-header treats the first row as data.
+separator (use $'\\t' for a tab), --no-header treats the first row as data when
+reading and suppresses the header row when writing CSV.
+
+--root NAME names the markup wrapper for --to xml/html (default root).
 
 EXPR is a jq-like path: .name, .\"key\", [\"key\"], [], [i], .*, .., ..name,
 @attr and [path op lit], with stages joined by '|'. Comparisons are
 == != < <= > >=; booleans and null only compare with == and !=.
 
-exit codes: 0 ok, 1 usage, 2 parse error, 3 empty query result, 4 I/O error";
+exit codes: 0 ok, 1 usage, 2 parse or render error, 3 empty query result,
+4 I/O error";
 
 /// When to emit ANSI colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +94,7 @@ pub fn run<I: IntoIterator<Item = String>>(args: I) -> i32 {
             EXIT_OK
         }
         "fmt" => cmd_fmt(rest),
+        "convert" => cmd_convert(rest),
         "query" => cmd_query(rest),
         "hl" => cmd_hl(rest),
         "formats" => cmd_formats(rest),
@@ -372,6 +380,202 @@ fn cmd_fmt(args: &[String]) -> i32 {
         return EXIT_IO;
     }
     EXIT_OK
+}
+
+fn cmd_convert(args: &[String]) -> i32 {
+    let mut from: Option<String> = None;
+    let mut to: Option<String> = None;
+    let mut root = "root".to_string();
+    let mut color = ColorChoice::Auto;
+    let mut minify = false;
+    let mut indent: Option<usize> = None;
+    let mut options = Options::default();
+    let mut files: Vec<String> = Vec::new();
+    let mut rest_is_file = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if rest_is_file {
+            files.push(arg.to_string());
+        } else if arg == "--" {
+            rest_is_file = true;
+        } else if arg == "-" {
+            files.push(arg.to_string());
+        } else if arg == "-h" || arg == "--help" {
+            println!("{USAGE}");
+            return EXIT_OK;
+        } else if arg == "--from" {
+            match args.get(index + 1) {
+                Some(value) => {
+                    from = Some(value.clone());
+                    index += 1;
+                }
+                None => return usage_error("--from needs a format name"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--from=") {
+            from = Some(value.to_string());
+        } else if arg == "--to" {
+            match args.get(index + 1) {
+                Some(value) => {
+                    to = Some(value.clone());
+                    index += 1;
+                }
+                None => return usage_error("--to needs a format name"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--to=") {
+            to = Some(value.to_string());
+        } else if arg == "--root" {
+            match args.get(index + 1) {
+                Some(value) => {
+                    root = value.clone();
+                    index += 1;
+                }
+                None => return usage_error("--root needs an element name"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--root=") {
+            root = value.to_string();
+        } else if arg == "--color" {
+            match args.get(index + 1) {
+                Some(value) => match parse_color(value) {
+                    Ok(choice) => {
+                        color = choice;
+                        index += 1;
+                    }
+                    Err(err) => return usage_error(&err),
+                },
+                None => return usage_error("--color needs a value"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--color=") {
+            match parse_color(value) {
+                Ok(choice) => color = choice,
+                Err(err) => return usage_error(&err),
+            }
+        } else if arg == "--delim" {
+            match args.get(index + 1) {
+                Some(value) => match parse_delim(value) {
+                    Ok(byte) => {
+                        options.delim = Some(byte);
+                        index += 1;
+                    }
+                    Err(err) => return usage_error(&err),
+                },
+                None => return usage_error("--delim needs a character"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--delim=") {
+            match parse_delim(value) {
+                Ok(byte) => options.delim = Some(byte),
+                Err(err) => return usage_error(&err),
+            }
+        } else if arg == "--no-header" {
+            options.no_header = true;
+        } else if arg == "--minify" {
+            if indent.is_some() {
+                return usage_error("--minify conflicts with --indent");
+            }
+            minify = true;
+        } else if arg == "--indent" {
+            match args.get(index + 1).map(|value| value.parse::<usize>()) {
+                Some(Ok(value)) => {
+                    if minify {
+                        return usage_error("--indent conflicts with --minify");
+                    }
+                    indent = Some(value);
+                    index += 1;
+                }
+                Some(Err(_)) => return usage_error("--indent needs a non-negative integer"),
+                None => return usage_error("--indent needs a value"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--indent=") {
+            match value.parse::<usize>() {
+                Ok(value) => {
+                    if minify {
+                        return usage_error("--indent conflicts with --minify");
+                    }
+                    indent = Some(value);
+                }
+                Err(_) => return usage_error("--indent needs a non-negative integer"),
+            }
+        } else if arg.starts_with('-') {
+            return usage_error(&format!("unknown option '{arg}'"));
+        } else {
+            files.push(arg.to_string());
+        }
+        index += 1;
+    }
+
+    let Some(to) = to else {
+        return usage_error("convert needs --to FORMAT");
+    };
+    let target = match resolve_format(Some(&to)) {
+        Ok(Some(format)) => format,
+        Ok(None) => unreachable!("a name was given"),
+        Err(err) => return usage_error(&err),
+    };
+    if target.name() != "csv" && (options.delim.is_some() || options.no_header) {
+        return usage_error("--delim and --no-header are only valid with --to csv");
+    }
+    if matches!(target.name(), "xml" | "html") && !valid_markup_name(&root) {
+        return usage_error(&format!("--root needs an XML element name, not '{root}'"));
+    }
+    let forced = match resolve_format(from.as_deref()) {
+        Ok(format) => format,
+        Err(err) => return usage_error(&err),
+    };
+    let style = if minify {
+        Style::Minify
+    } else {
+        Style::Pretty {
+            indent: indent.unwrap_or(2),
+        }
+    };
+    let convert_opts = ConvertOpts {
+        style,
+        root,
+        delim: options.delim,
+        no_header: options.no_header,
+    };
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let color = color.enabled();
+    for input in &inputs(files) {
+        let Loaded { doc, .. } = match load_document(input, forced, &options) {
+            Ok(loaded) => loaded,
+            Err(code) => return code,
+        };
+        let mut plain = PlainSink::new();
+        let rendered = if color {
+            let mut sink = AnsiSink::new(&mut plain, &theme::DEFAULT);
+            convert::convert(target, &doc, &convert_opts, &mut sink)
+        } else {
+            convert::convert(target, &doc, &convert_opts, &mut plain)
+        };
+        if let Err(err) = rendered {
+            eprintln!("dq: {}: {err}", label_for(input));
+            return EXIT_PARSE;
+        }
+        let mut text = plain.into_string();
+        text.push('\n');
+        if let Err(err) = out.write_all(text.as_bytes()) {
+            eprintln!("dq: {err}");
+            return EXIT_IO;
+        }
+    }
+    if let Err(err) = out.flush() {
+        eprintln!("dq: {err}");
+        return EXIT_IO;
+    }
+    EXIT_OK
+}
+
+/// Same rule as the markup projection: ASCII XML names only.
+fn valid_markup_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
 }
 
 fn cmd_query(args: &[String]) -> i32 {
