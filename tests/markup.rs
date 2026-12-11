@@ -161,3 +161,83 @@ fn query_projects_elements_attributes_and_names() {
         assert_eq!(stdout(&names), "alpha\nbeta\n", "{fixture}");
     }
 }
+
+/// The entity spellings both formats must decode in the tree and re-encode
+/// exactly once on output. `&#65;`/`&#x42;` decode to `A`/`B`, so a correct
+/// document renders `&amp;&lt;AB`.
+const ENTITY_XML: &str = "<wrap><a x=\"&amp;&lt;&#65;&#x42;\">&amp;&lt;&#65;&#x42;</a></wrap>";
+const ENTITY_HTML: &str = "<div><p x=\"&amp;&lt;&#65;&#x42;\">&amp;&lt;&#65;&#x42;</p></div>";
+const ENTITY_DECODED: &str = "&<AB";
+
+#[test]
+fn entities_render_with_one_layer_and_are_idempotent() {
+    let cases = [
+        (
+            "xml",
+            ENTITY_XML,
+            "<wrap><a x=\"&amp;&lt;AB\">&amp;&lt;AB</a></wrap>\n",
+        ),
+        (
+            "html",
+            ENTITY_HTML,
+            "<div><p x=\"&amp;&lt;AB\">&amp;&lt;AB</p></div>\n",
+        ),
+    ];
+    for (format, source, expected) in cases {
+        let minified = run_with_stdin(&["fmt", "--minify", "--from", format], source.as_bytes());
+        assert_eq!(code(&minified), 0, "{format}: {}", stderr(&minified));
+        assert_eq!(stdout(&minified), expected, "{format} first pass");
+        assert!(
+            !stdout(&minified).contains("&amp;amp;"),
+            "{format} double-encoded: {}",
+            stdout(&minified)
+        );
+
+        let again = run_with_stdin(&["fmt", "--minify", "--from", format], &minified.stdout);
+        assert_eq!(code(&again), 0, "{format}: {}", stderr(&again));
+        assert_eq!(again.stdout, minified.stdout, "{format} is not idempotent");
+    }
+}
+
+/// This is the tree half of the entity contract. It is ignored because it
+/// cannot pass until `core::doc::Doc::leaf_text` learns a per-format decode
+/// step; `Scalar::Str` only applies JSON `unescape`, so `query` still sees the
+/// source spelling `&amp;` while the renderers decode and re-encode.
+#[test]
+#[ignore = "blocked on a core decode hook: leaf_text only JSON-unescapes"]
+fn entities_are_decoded_in_the_tree() {
+    let cases = [
+        ("xml", ENTITY_XML, ".a[]", ".a.x"),
+        ("html", ENTITY_HTML, ".p[]", ".p.x"),
+    ];
+    for (format, source, text_expr, attr_expr) in cases {
+        let text = run_with_stdin(
+            &["query", "--from", format, "-r", text_expr],
+            source.as_bytes(),
+        );
+        assert_eq!(code(&text), 0, "{format}: {}", stderr(&text));
+        assert_eq!(
+            stdout(&text),
+            format!("{ENTITY_DECODED}\n"),
+            "{format} text"
+        );
+
+        let attr = run_with_stdin(
+            &["query", "--from", format, "-r", attr_expr],
+            source.as_bytes(),
+        );
+        assert_eq!(code(&attr), 0, "{format}: {}", stderr(&attr));
+        assert_eq!(
+            stdout(&attr),
+            format!("{ENTITY_DECODED}\n"),
+            "{format} attr"
+        );
+
+        let projection = run_with_stdin(&["query", "--from", format, text_expr], source.as_bytes());
+        assert_eq!(
+            stdout(&projection),
+            format!("\"{ENTITY_DECODED}\"\n"),
+            "{format} JSON projection"
+        );
+    }
+}
