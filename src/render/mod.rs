@@ -1,6 +1,10 @@
 //! Output helpers shared by every format: style selection, JSON string
 //! quoting and an indentation-aware writer on top of a sink.
 
+pub mod ansi;
+pub mod theme;
+
+use crate::core::doc::TokKind;
 use crate::core::sink::Sink;
 
 /// How a document should be laid out.
@@ -81,6 +85,11 @@ impl<'a> Writer<'a> {
 
     pub fn text(&mut self, s: &str) {
         self.sink.text(s);
+    }
+
+    /// A classified token; plain sinks write it verbatim.
+    pub fn tok(&mut self, kind: TokKind, s: &str) {
+        self.sink.tok(kind, s);
     }
 
     /// Newline plus indentation at the current depth; nothing when minifying.

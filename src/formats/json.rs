@@ -5,7 +5,7 @@
 //! trailing garbage) and records a span for every leaf. Duplicate object keys
 //! and document order are preserved.
 
-use crate::core::doc::{Doc, Node, NodeId, ScalarKind, Span};
+use crate::core::doc::{Doc, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
 use crate::formats::{Format, ParseOpts, Sniff};
@@ -45,9 +45,10 @@ fn sniff_json(head: &[u8]) -> Sniff {
     for &byte in rest {
         match byte {
             b' ' | b'\t' | b'\n' | b'\r' => {}
-            b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => {
-                return Sniff::LIKELY;
-            }
+            // A container start is the strongest JSON signal.
+            b'{' | b'[' => return Sniff::LIKELY,
+            // Scalars are valid JSON, but text can start the same way.
+            b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => return Sniff::WEAK,
             _ => return Sniff::NONE,
         }
     }
@@ -82,11 +83,11 @@ fn write_node(doc: &Doc, id: NodeId, writer: &mut Writer<'_>) -> Result<(), Rend
             Ok(())
         }
         Node::Seq { children } => {
-            writer.text("[");
+            writer.tok(TokKind::Punct, "[");
             writer.enter();
             for (index, &child) in children.iter().enumerate() {
                 if index > 0 {
-                    writer.text(",");
+                    writer.tok(TokKind::Punct, ",");
                 }
                 writer.nl();
                 write_node(doc, child, writer)?;
@@ -95,11 +96,11 @@ fn write_node(doc: &Doc, id: NodeId, writer: &mut Writer<'_>) -> Result<(), Rend
             if !children.is_empty() {
                 writer.nl();
             }
-            writer.text("]");
+            writer.tok(TokKind::Punct, "]");
             Ok(())
         }
         Node::Map { children } => {
-            writer.text("{");
+            writer.tok(TokKind::Punct, "{");
             writer.enter();
             let mut first = true;
             for &child in children {
@@ -109,11 +110,14 @@ fn write_node(doc: &Doc, id: NodeId, writer: &mut Writer<'_>) -> Result<(), Rend
                 if first {
                     first = false;
                 } else {
-                    writer.text(",");
+                    writer.tok(TokKind::Punct, ",");
                 }
                 writer.nl();
-                writer.text(&render::quote_str(&doc.leaf_text(*key).unwrap_or_default()));
-                writer.text(":");
+                writer.tok(
+                    TokKind::Key,
+                    &render::quote_str(&doc.leaf_text(*key).unwrap_or_default()),
+                );
+                writer.tok(TokKind::Punct, ":");
                 writer.space();
                 write_node(doc, *value, writer)?;
             }
@@ -121,23 +125,40 @@ fn write_node(doc: &Doc, id: NodeId, writer: &mut Writer<'_>) -> Result<(), Rend
             if !first {
                 writer.nl();
             }
-            writer.text("}");
+            writer.tok(TokKind::Punct, "}");
             Ok(())
         }
         Node::Scalar {
             kind: ScalarKind::Str,
             ..
         } => {
-            writer.text(&render::quote_str(&doc.leaf_text(id).unwrap_or_default()));
+            writer.tok(
+                TokKind::Str,
+                &render::quote_str(&doc.leaf_text(id).unwrap_or_default()),
+            );
             Ok(())
         }
-        Node::Scalar { span, .. } | Node::Raw { span, .. } => {
-            writer.text(doc.slice(*span));
+        Node::Scalar { kind, span } => {
+            writer.tok(scalar_token(*kind), doc.slice(*span));
+            Ok(())
+        }
+        Node::Raw { kind, span } => {
+            writer.tok(*kind, doc.slice(*span));
             Ok(())
         }
         Node::Comment { .. } => Ok(()),
         Node::Pair { .. } => Err(RenderError::new("cannot render a bare pair")),
         Node::Elem { .. } => Err(RenderError::new("json cannot render an element node")),
+    }
+}
+
+fn scalar_token(kind: ScalarKind) -> TokKind {
+    match kind {
+        ScalarKind::Str => TokKind::Str,
+        ScalarKind::Int | ScalarKind::Float => TokKind::Num,
+        ScalarKind::Bool => TokKind::Bool,
+        ScalarKind::Null => TokKind::Null,
+        ScalarKind::Raw => TokKind::Raw,
     }
 }
 

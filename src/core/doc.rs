@@ -77,6 +77,49 @@ pub enum TokKind {
     Raw,
 }
 
+impl TokKind {
+    /// Number of token kinds, for table-sized arrays.
+    pub const COUNT: usize = 11;
+
+    /// Index into a `[_; TokKind::COUNT]` table.
+    pub const fn index(self) -> usize {
+        match self {
+            TokKind::Key => 0,
+            TokKind::Attr => 1,
+            TokKind::Str => 2,
+            TokKind::Num => 3,
+            TokKind::Bool => 4,
+            TokKind::Null => 5,
+            TokKind::Punct => 6,
+            TokKind::Comment => 7,
+            TokKind::Tag => 8,
+            TokKind::Decl => 9,
+            TokKind::Raw => 10,
+        }
+    }
+
+    /// The default token class for a tree node. Formats with richer
+    /// classification override [`crate::formats::Format::tok`].
+    pub fn from_node(doc: &Doc, id: NodeId) -> Self {
+        match doc.node(id) {
+            Some(Node::Root { .. } | Node::Map { .. } | Node::Seq { .. } | Node::Pair { .. }) => {
+                TokKind::Punct
+            }
+            Some(Node::Elem { .. }) => TokKind::Tag,
+            Some(Node::Scalar { kind, .. }) => match kind {
+                ScalarKind::Str => TokKind::Str,
+                ScalarKind::Int | ScalarKind::Float => TokKind::Num,
+                ScalarKind::Bool => TokKind::Bool,
+                ScalarKind::Null => TokKind::Null,
+                ScalarKind::Raw => TokKind::Raw,
+            },
+            Some(Node::Comment { .. }) => TokKind::Comment,
+            Some(Node::Raw { kind, .. }) => *kind,
+            None => TokKind::Raw,
+        }
+    }
+}
+
 /// One node of the document tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Node {

@@ -7,7 +7,7 @@ pub mod json;
 
 use std::path::Path;
 
-use crate::core::doc::{Doc, Node, NodeId, ScalarKind, TokKind};
+use crate::core::doc::{Doc, NodeId, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
 use crate::render::RenderOpts;
@@ -62,22 +62,7 @@ pub trait Format: Send + Sync {
 
     /// Token class of a node, for colouring and diagnostics.
     fn tok(&self, doc: &Doc, id: NodeId) -> TokKind {
-        match doc.node(id) {
-            Some(Node::Root { .. } | Node::Map { .. } | Node::Seq { .. } | Node::Pair { .. }) => {
-                TokKind::Punct
-            }
-            Some(Node::Elem { .. }) => TokKind::Tag,
-            Some(Node::Scalar { kind, .. }) => match kind {
-                ScalarKind::Str => TokKind::Str,
-                ScalarKind::Int | ScalarKind::Float => TokKind::Num,
-                ScalarKind::Bool => TokKind::Bool,
-                ScalarKind::Null => TokKind::Null,
-                ScalarKind::Raw => TokKind::Raw,
-            },
-            Some(Node::Comment { .. }) => TokKind::Comment,
-            Some(Node::Raw { kind, .. }) => *kind,
-            None => TokKind::Raw,
-        }
+        TokKind::from_node(doc, id)
     }
 }
 
