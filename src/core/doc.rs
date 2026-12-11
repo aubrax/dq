@@ -148,6 +148,10 @@ pub enum Node {
     Scalar {
         kind: ScalarKind,
         span: Span,
+        /// Parser-produced text, when the source span needs decoding (JSON
+        /// escapes, XML/HTML entities). `None` means the span is already the
+        /// text the tree owes query and render.
+        decoded: Option<Box<str>>,
     },
     Comment {
         span: Span,
@@ -238,13 +242,14 @@ impl Doc {
         }
     }
 
-    /// Text of a leaf, with quoted strings decoded. Containers have no text.
+    /// Text of a leaf: parser-decoded text when the node carries it, else the
+    /// source slice. Containers have no text.
     pub fn leaf_text(&self, id: NodeId) -> Option<Cow<'_, str>> {
         match self.node(id)? {
             Node::Scalar {
-                kind: ScalarKind::Str,
-                span,
-            } => Some(Cow::Owned(unescape(self.slice(*span)))),
+                decoded: Some(text),
+                ..
+            } => Some(Cow::Borrowed(text)),
             Node::Scalar { span, .. } | Node::Comment { span } | Node::Raw { span, .. } => {
                 Some(Cow::Borrowed(self.slice(*span)))
             }
@@ -291,69 +296,4 @@ fn hull_all(doc: &Doc, children: &[NodeId]) -> Span {
         .iter()
         .skip(1)
         .fold(doc.span(first), |span, &child| span.hull(doc.span(child)))
-}
-
-/// Decode a quoted string body according to JSON escape rules. The parser has
-/// already validated the input, so unreadable escapes become U+FFFD instead of
-/// failing.
-pub fn unescape(text: &str) -> String {
-    let body = text
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(text);
-    let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('b') => out.push('\u{0008}'),
-            Some('f') => out.push('\u{000c}'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some('u') => push_unicode(&mut out, &mut chars),
-            Some(other) => out.push(other),
-            None => break,
-        }
-    }
-    out
-}
-
-fn push_unicode(out: &mut String, chars: &mut std::str::Chars<'_>) {
-    let Some(mut code) = read_hex4(chars) else {
-        out.push('\u{fffd}');
-        return;
-    };
-    if (0xd800..0xdc00).contains(&code) {
-        // A high surrogate is only valid as the first half of a pair.
-        if chars.next() != Some('\\') || chars.next() != Some('u') {
-            out.push('\u{fffd}');
-            return;
-        }
-        let Some(low) = read_hex4(chars) else {
-            out.push('\u{fffd}');
-            return;
-        };
-        if (0xdc00..0xe000).contains(&low) {
-            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-        } else {
-            out.push('\u{fffd}');
-            return;
-        }
-    }
-    match char::from_u32(code) {
-        Some(ch) => out.push(ch),
-        None => out.push('\u{fffd}'),
-    }
-}
-
-fn read_hex4(chars: &mut std::str::Chars<'_>) -> Option<u32> {
-    let mut code = 0_u32;
-    for _ in 0..4 {
-        code = code * 16 + chars.next()?.to_digit(16)?;
-    }
-    Some(code)
 }

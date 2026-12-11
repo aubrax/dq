@@ -335,7 +335,7 @@ fn lex_string(src: &str, start: usize) -> Result<(String, usize), QueryError> {
             Some(_) => end += 1,
         }
     }
-    Ok((crate::core::doc::unescape(&src[start..end]), end))
+    Ok((crate::render::unescape(&src[start..end]), end))
 }
 
 /// Scan a decimal number: `-`? digits (`.` digits)?. No exponent.

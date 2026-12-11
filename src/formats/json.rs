@@ -146,7 +146,7 @@ fn write_node(
             );
             Ok(())
         }
-        Node::Scalar { kind, span } => {
+        Node::Scalar { kind, span, .. } => {
             writer.tok(scalar_token(*kind), doc.slice(*span));
             Ok(())
         }
@@ -268,9 +268,11 @@ fn parse_value(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<Nod
         Some(b'[') => parse_array(lexer, doc, depth),
         Some(b'"') => {
             let span = lexer.lex_string()?;
+            let decoded = render::unescape(&lexer.src[span.start as usize..span.end as usize]);
             Ok(doc.push(Node::Scalar {
                 kind: ScalarKind::Str,
                 span,
+                decoded: Some(decoded.into_boxed_str()),
             }))
         }
         Some(b'-' | b'0'..=b'9') => parse_number(lexer, doc),
@@ -279,6 +281,7 @@ fn parse_value(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<Nod
             Ok(doc.push(Node::Scalar {
                 kind: ScalarKind::Bool,
                 span,
+                decoded: None,
             }))
         }
         Some(b'f') => {
@@ -286,6 +289,7 @@ fn parse_value(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<Nod
             Ok(doc.push(Node::Scalar {
                 kind: ScalarKind::Bool,
                 span,
+                decoded: None,
             }))
         }
         Some(b'n') => {
@@ -293,6 +297,7 @@ fn parse_value(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<Nod
             Ok(doc.push(Node::Scalar {
                 kind: ScalarKind::Null,
                 span,
+                decoded: None,
             }))
         }
         _ => {
@@ -312,7 +317,11 @@ fn parse_number(lexer: &mut Lexer<'_>, doc: &mut Doc) -> Result<NodeId, ParseErr
     } else {
         ScalarKind::Int
     };
-    Ok(doc.push(Node::Scalar { kind, span }))
+    Ok(doc.push(Node::Scalar {
+        kind,
+        span,
+        decoded: None,
+    }))
 }
 
 fn parse_object(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<NodeId, ParseError> {
@@ -330,9 +339,11 @@ fn parse_object(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<No
             return Err(lexer.err_here("expected a string key"));
         }
         let key = lexer.lex_string()?;
+        let decoded = render::unescape(&lexer.src[key.start as usize..key.end as usize]);
         let key = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: key,
+            decoded: Some(decoded.into_boxed_str()),
         });
         lexer.skip_ws();
         if !lexer.eat(b':') {

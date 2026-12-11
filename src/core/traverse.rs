@@ -162,6 +162,7 @@ mod tests {
         doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: Span::new(start, start + text.len()),
+            decoded: None,
         })
     }
 

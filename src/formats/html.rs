@@ -342,6 +342,7 @@ fn parse_text(parser: &mut Parser<'_>, doc: &mut Doc, stack: &[(NodeId, String)]
         let node = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: Span::new(start, parser.pos),
+            decoded: Some(decode_entities(raw).into_boxed_str()),
         });
         append(doc, stack, node);
     }
@@ -415,6 +416,7 @@ fn parse_start_tag(
     let name = doc.push(Node::Scalar {
         kind: ScalarKind::Str,
         span: name_span,
+        decoded: None,
     });
 
     let mut attrs = Vec::new();
@@ -472,13 +474,17 @@ fn parse_start_tag(
                 None => return Err(parser.err_here("expected an attribute value")),
             }
         }
+        let decoded =
+            decode_entities(&parser.src[value_span.start as usize..value_span.end as usize]);
         let key = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: key_span,
+            decoded: None,
         });
         let value = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: value_span,
+            decoded: Some(decoded.into_boxed_str()),
         });
         attrs.push(doc.push(Node::Pair { key, value }));
     }
@@ -600,7 +606,8 @@ fn render_node(doc: &Doc, id: NodeId, writer: &mut Writer<'_>) -> Result<(), Ren
                 let raw = doc.slice(scalar_span(doc, *value));
                 if !raw.is_empty() {
                     writer.tok(TokKind::Punct, "=");
-                    let encoded = encode_attr(&decode_entities(raw));
+                    let decoded = doc.leaf_text(*value).unwrap_or_default();
+                    let encoded = encode_attr(&decoded);
                     writer.tok(TokKind::Str, &format!("\"{encoded}\""));
                 }
             }
@@ -621,12 +628,10 @@ fn render_node(doc: &Doc, id: NodeId, writer: &mut Writer<'_>) -> Result<(), Ren
         }
         Node::Scalar {
             kind: ScalarKind::Str,
-            span,
+            ..
         } => {
-            writer.tok(
-                TokKind::Str,
-                &encode_text(&decode_entities(doc.slice(*span))),
-            );
+            let text = doc.leaf_text(id).unwrap_or_default();
+            writer.tok(TokKind::Str, &encode_text(&text));
             Ok(())
         }
         Node::Scalar { span, .. } => {
@@ -731,8 +736,8 @@ mod tests {
                     walk(doc, *value, out);
                     out.push(')');
                 }
-                Node::Scalar { kind, span } => {
-                    let decoded = decode_entities(doc.slice(*span));
+                Node::Scalar { kind, .. } => {
+                    let decoded = doc.leaf_text(id).unwrap_or_default();
                     let _ = write!(out, "{kind:?}({decoded:?})");
                 }
                 Node::Comment { span } => {

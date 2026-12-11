@@ -60,6 +60,70 @@ pub fn quote_str(s: &str) -> String {
     out
 }
 
+/// Decode a quoted JSON/jq string body (backslash escapes, `\u` including
+/// surrogate pairs). Validated callers only; unreadable escapes become U+FFFD.
+pub fn unescape(text: &str) -> String {
+    let body = text
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(text);
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('b') => out.push('\u{0008}'),
+            Some('f') => out.push('\u{000c}'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => push_unicode(&mut out, &mut chars),
+            Some(other) => out.push(other),
+            None => break,
+        }
+    }
+    out
+}
+
+fn push_unicode(out: &mut String, chars: &mut std::str::Chars<'_>) {
+    let Some(mut code) = read_hex4(chars) else {
+        out.push('\u{fffd}');
+        return;
+    };
+    if (0xd800..0xdc00).contains(&code) {
+        // A high surrogate is only valid as the first half of a pair.
+        if chars.next() != Some('\\') || chars.next() != Some('u') {
+            out.push('\u{fffd}');
+            return;
+        }
+        let Some(low) = read_hex4(chars) else {
+            out.push('\u{fffd}');
+            return;
+        };
+        if (0xdc00..0xe000).contains(&low) {
+            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+        } else {
+            out.push('\u{fffd}');
+            return;
+        }
+    }
+    match char::from_u32(code) {
+        Some(ch) => out.push(ch),
+        None => out.push('\u{fffd}'),
+    }
+}
+
+fn read_hex4(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+    let mut code = 0_u32;
+    for _ in 0..4 {
+        code = code * 16 + chars.next()?.to_digit(16)?;
+    }
+    Some(code)
+}
+
 /// Indentation-aware writer. Pretty mode emits newlines and indentation;
 /// minified mode emits neither, so the format code can stay style-agnostic.
 pub struct Writer<'a> {

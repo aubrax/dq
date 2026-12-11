@@ -199,12 +199,9 @@ fn entities_render_with_one_layer_and_are_idempotent() {
     }
 }
 
-/// This is the tree half of the entity contract. It is ignored because it
-/// cannot pass until `core::doc::Doc::leaf_text` learns a per-format decode
-/// step; `Scalar::Str` only applies JSON `unescape`, so `query` still sees the
-/// source spelling `&amp;` while the renderers decode and re-encode.
+/// The entity half of the contract: the tree stores decoded text, so query and
+/// the JSON projection see `&<AB`, while the renderer puts back a single layer.
 #[test]
-#[ignore = "blocked on a core decode hook: leaf_text only JSON-unescapes"]
 fn entities_are_decoded_in_the_tree() {
     let cases = [
         ("xml", ENTITY_XML, ".a[]", ".a.x"),
@@ -240,4 +237,69 @@ fn entities_are_decoded_in_the_tree() {
             "{format} JSON projection"
         );
     }
+
+    // JSON has the same seam: the parser stores the decoded string, so `-r`
+    // prints the character rather than the escape.
+    let json = run_with_stdin(
+        &["query", "--from", "json", "-r", ".k"],
+        br#"{"k":"a\u0041b"}"#,
+    );
+    assert_eq!(code(&json), 0, "{}", stderr(&json));
+    assert_eq!(stdout(&json), "aAb\n");
+    let projection = run_with_stdin(&["query", "--from", "json", ".k"], br#"{"k":"a\u0041b"}"#);
+    assert_eq!(stdout(&projection), "\"aAb\"\n");
+}
+
+#[test]
+fn root_field_matches_past_a_prolog_or_doctype() {
+    let xml = b"<?xml version=\"1.0\"?>\n<root><item name=\"alpha\">one</item></root>";
+    let html = b"<!doctype html><html><body><item name=\"alpha\">one</item></body></html>";
+
+    let xml_root = run_with_stdin(&["query", "--from", "xml", ".root"], xml);
+    assert_eq!(code(&xml_root), 0, "{}", stderr(&xml_root));
+    assert_eq!(
+        stdout(&xml_root),
+        "{\"tag\":\"root\",\"attrs\":{},\"children\":[{\"tag\":\"item\",\"attrs\":{\"name\":\"alpha\"},\"children\":[\"one\"]}]}\n"
+    );
+
+    let html_root = run_with_stdin(&["query", "--from", "html", ".html"], html);
+    assert_eq!(code(&html_root), 0, "{}", stderr(&html_root));
+    assert!(
+        stdout(&html_root).starts_with("{\"tag\":\"html\""),
+        "{}",
+        stdout(&html_root)
+    );
+
+    // `.` is the document root, prolog/doctype included.
+    let xml_dot = run_with_stdin(&["query", "--from", "xml", "."], xml);
+    assert_eq!(
+        stdout(&xml_dot),
+        "<?xml version=\"1.0\"?>{\"tag\":\"root\",\"attrs\":{},\"children\":[{\"tag\":\"item\",\"attrs\":{\"name\":\"alpha\"},\"children\":[\"one\"]}]}\n"
+    );
+    let html_dot = run_with_stdin(&["query", "--from", "html", "."], html);
+    assert!(
+        stdout(&html_dot).starts_with("<!doctype html>{\"tag\":\"html\""),
+        "{}",
+        stdout(&html_dot)
+    );
+
+    // `[0]` still counts the real first child: the prolog/doctype.
+    let xml_first = run_with_stdin(&["query", "--from", "xml", ".[0]"], xml);
+    assert_eq!(stdout(&xml_first), "<?xml version=\"1.0\"?>\n");
+    let html_first = run_with_stdin(&["query", "--from", "html", ".[0]"], html);
+    assert_eq!(stdout(&html_first), "<!doctype html>\n");
+
+    // Recursive descent is unchanged by the root rule.
+    let xml_name = run_with_stdin(&["query", "--from", "xml", "-r", "..name"], xml);
+    assert_eq!(stdout(&xml_name), "alpha\n");
+    let html_name = run_with_stdin(&["query", "--from", "html", "-r", "..name"], html);
+    assert_eq!(stdout(&html_name), "alpha\n");
+
+    // The JSON path does not see a synthetic root.
+    let json = run_with_stdin(&["query", "--from", "json", ".k"], br#"{"k":1}"#);
+    assert_eq!(stdout(&json), "1\n");
+    let json_first = run_with_stdin(&["query", "--from", "json", ".[0]"], b"[10,20]");
+    assert_eq!(stdout(&json_first), "10\n");
+    let json_dot = run_with_stdin(&["query", "--from", "json", "."], b"{\"k\":1}");
+    assert_eq!(stdout(&json_dot), "{\"k\":1}\n");
 }

@@ -44,10 +44,29 @@ fn eval_steps(
     Ok(frontier)
 }
 
-/// The document's value: queries see the root value, not the synthetic root.
+/// The document's value. A leading prolog, doctype or comment is metadata: in
+/// that case the value is the synthetic root, so `.name` can match the real
+/// element while `[0]` still counts the metadata as the first child. When the
+/// first child is already a value (JSON documents, or markup without a
+/// prolog), evaluation starts there and nothing changes.
 fn document_value(doc: &Doc) -> NodeId {
     match doc.node(doc.root) {
-        Some(Node::Root { children }) if !children.is_empty() => children[0],
+        Some(Node::Root { children }) => match children.first() {
+            Some(&first)
+                if matches!(
+                    doc.node(first),
+                    Some(
+                        Node::Map { .. }
+                            | Node::Seq { .. }
+                            | Node::Elem { .. }
+                            | Node::Scalar { .. }
+                    )
+                ) =>
+            {
+                first
+            }
+            _ => doc.root,
+        },
         _ => doc.root,
     }
 }
@@ -83,6 +102,22 @@ fn field(doc: &Doc, id: NodeId, name: &str, out: &mut Vec<NodeId>) {
             for (key, value) in pairs(doc, id) {
                 if text(doc, key).as_deref() == Some(name) {
                     out.push(value);
+                }
+            }
+        }
+        Some(Node::Root { children }) => {
+            // A document root addresses its direct child elements by tag name
+            // and direct pairs by key, so `.rootElement` works past a prolog or
+            // doctype. Bracket indexing still counts every real child.
+            for &child in children {
+                match doc.node(child) {
+                    Some(Node::Elem { .. }) if tag_name(doc, child).as_deref() == Some(name) => {
+                        out.push(child);
+                    }
+                    Some(Node::Pair { key, value }) if text(doc, *key).as_deref() == Some(name) => {
+                        out.push(*value);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -189,7 +224,7 @@ enum Operand<'a> {
 
 fn operand<'a>(doc: &'a Doc, id: NodeId) -> Option<Operand<'a>> {
     match doc.node(id)? {
-        Node::Scalar { kind, span } => Some(match kind {
+        Node::Scalar { kind, span, .. } => Some(match kind {
             ScalarKind::Int | ScalarKind::Float => match doc.slice(*span).parse::<f64>() {
                 Ok(value) => Operand::Num(value),
                 Err(_) => Operand::Text(Cow::Borrowed(doc.slice(*span))),
@@ -329,11 +364,12 @@ mod tests {
             doc.push(Node::Scalar {
                 kind: ScalarKind::Str,
                 span: Span::new(start, end),
+                decoded: None,
             })
         };
         let name = scalar(&mut doc, 0, 1);
         let attr_key = scalar(&mut doc, 2, 3);
-        let attr_value = scalar(&mut doc, 4, 7);
+        let attr_value = scalar(&mut doc, 5, 6);
         let attribute = doc.push(Node::Pair {
             key: attr_key,
             value: attr_value,
