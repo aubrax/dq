@@ -1,0 +1,13 @@
+{
+  "name": "dq",
+  "tags": [
+    "json",
+    "query"
+  ],
+  "nested": {
+    "on": true,
+    "off": false,
+    "nil": null
+  },
+  "n": -0.5e2
+}
