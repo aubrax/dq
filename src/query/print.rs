@@ -7,8 +7,19 @@
 //!
 //! * scalars become JSON literals (numbers keep their source text);
 //! * a `Map` becomes an object, duplicate keys preserved in document order;
-//! * a `Seq` or `Root` becomes an array;
-//! * an `Elem` becomes `{"tag":…,"attrs":{…},"children":[…]}`.
+//! * a `Seq` becomes an array;
+//! * an `Elem` becomes `{"tag":…,"attrs":{…},"children":[…]}`;
+//! * a `Raw` token becomes a JSON string; a `Comment` emits nothing.
+//!
+//! # The document root
+//!
+//! `.` at the synthetic `Root` is the *document content*, not the root node:
+//! prolog, doctype and comment children are metadata and are dropped. A single
+//! content child (an element, map, seq or scalar) is one value; a stream of
+//! several documents yields one value per document; a root holding bare pairs
+//! (INI) is one mapping object. `[i]` indexes that same content list, so `[0]`
+//! is the first document value (the root element, not `<?xml?>`). A document
+//! with no content yields nothing (exit 3).
 //!
 //! The element projection is the bridge to HTML and XML: their query results
 //! print as the JSON shape above until those formats get a native renderer.

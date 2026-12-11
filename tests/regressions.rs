@@ -568,7 +568,6 @@ fn recursive_descent_terminates_on_ten_thousand_deep_yaml() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "F1: a comment attached to a YAML map makes `query .` exit 4"]
 fn yaml_map_comment_projects_as_json() {
     let output = run_with_stdin(&["query", ".", "--from", "yaml"], b"# c\nname: x\n");
     assert_eq!(code(&output), 0, "{}", stderr(&output));
@@ -576,7 +575,6 @@ fn yaml_map_comment_projects_as_json() {
 }
 
 #[test]
-#[ignore = "F1: a comment attached to a TOML table makes `query .` exit 4"]
 fn toml_map_comment_projects_as_json() {
     let output = run_with_stdin(&["query", ".", "--from", "toml"], b"# c\na = 1\n");
     assert_eq!(code(&output), 0, "{}", stderr(&output));
@@ -584,7 +582,6 @@ fn toml_map_comment_projects_as_json() {
 }
 
 #[test]
-#[ignore = "F2: a comment child leaves a stray comma in the JSON array"]
 fn yaml_sequence_comment_projects_as_json() {
     let output = run_with_stdin(&["query", ".", "--from", "yaml"], b"# c\n- 1\n- 2\n");
     assert_eq!(code(&output), 0, "{}", stderr(&output));
@@ -592,7 +589,6 @@ fn yaml_sequence_comment_projects_as_json() {
 }
 
 #[test]
-#[ignore = "F2: a comment child leaves a stray comma in the JSON array"]
 fn xml_element_comment_projects_as_json() {
     let output = run_with_stdin(&["query", ".", "--from", "xml"], b"<r><!--c--><a>1</a></r>");
     assert_eq!(code(&output), 0, "{}", stderr(&output));
@@ -603,7 +599,6 @@ fn xml_element_comment_projects_as_json() {
 }
 
 #[test]
-#[ignore = "F2: a comment child leaves a stray comma in the JSON array"]
 fn html_element_comment_projects_as_json() {
     let output = run_with_stdin(
         &["query", ".", "--from", "html"],
@@ -618,7 +613,6 @@ fn html_element_comment_projects_as_json() {
 }
 
 #[test]
-#[ignore = "F3: INI's root holds bare pairs, which the JSON writer rejects"]
 fn ini_query_projects_the_root_mapping() {
     let output = run_with_stdin(&["query", ".", "--from", "ini"], b"a = 1\nb = 2\n");
     assert_eq!(code(&output), 0, "{}", stderr(&output));
@@ -626,7 +620,6 @@ fn ini_query_projects_the_root_mapping() {
 }
 
 #[test]
-#[ignore = "F5: Node::Raw is written unquoted, so query output is not JSON"]
 fn html_rawtext_query_is_json() {
     let output = run_with_stdin(
         &["query", ".", "--from", "html"],
@@ -637,25 +630,102 @@ fn html_rawtext_query_is_json() {
 }
 
 #[test]
-#[ignore = "F6: non-finite floats are written as bare inf/NaN, which is not JSON"]
-fn yaml_non_finite_floats_convert_to_valid_json() {
-    let output = run_with_stdin(
-        &["convert", "--to", "json", "--from", "yaml"],
-        b"a: .inf\nb: -.inf\nc: .nan\n",
-    );
-    assert_eq!(code(&output), 0, "{}", stderr(&output));
-    assert_valid_json(&output.stdout, "yaml .inf/.nan");
+fn yaml_non_finite_floats_are_render_errors() {
+    // JSON has no inf/nan, so the projection names the value and exits 2.
+    for (source, value) in [
+        ("a: .inf\n", "inf"),
+        ("a: -.inf\n", "-inf"),
+        ("a: .nan\n", "NaN"),
+    ] {
+        for args in [
+            vec!["convert", "--to", "json", "--from", "yaml"],
+            vec!["query", ".", "--from", "yaml"],
+        ] {
+            let output = run_with_stdin(&args, source.as_bytes());
+            assert_eq!(code(&output), 2, "{args:?} {source:?}: {}", stderr(&output));
+            assert!(
+                stdout(&output).is_empty(),
+                "{args:?} {source:?}: wrote a value"
+            );
+            assert!(
+                stderr(&output).contains(value),
+                "{args:?} {source:?}: error does not name {value:?}: {}",
+                stderr(&output)
+            );
+        }
+    }
 }
 
 #[test]
-#[ignore = "F6: non-finite floats are written as bare inf/NaN, which is not JSON"]
-fn toml_non_finite_floats_convert_to_valid_json() {
-    let output = run_with_stdin(
-        &["convert", "--to", "json", "--from", "toml"],
-        b"a = inf\nb = -inf\nc = nan\n",
-    );
-    assert_eq!(code(&output), 0, "{}", stderr(&output));
-    assert_valid_json(&output.stdout, "toml inf/nan");
+fn toml_non_finite_floats_are_render_errors() {
+    for (source, value) in [
+        ("a = inf\n", "inf"),
+        ("a = -inf\n", "-inf"),
+        ("a = nan\n", "NaN"),
+    ] {
+        for args in [
+            vec!["convert", "--to", "json", "--from", "toml"],
+            vec!["query", ".", "--from", "toml"],
+        ] {
+            let output = run_with_stdin(&args, source.as_bytes());
+            assert_eq!(code(&output), 2, "{args:?} {source:?}: {}", stderr(&output));
+            assert!(
+                stdout(&output).is_empty(),
+                "{args:?} {source:?}: wrote a value"
+            );
+            assert!(
+                stderr(&output).contains(value),
+                "{args:?} {source:?}: error does not name {value:?}: {}",
+                stderr(&output)
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Probe 6: the document root. Finding F4 (prolog/doctype leaking) and F13
+// (render errors exiting 4).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prolog_and_doctype_are_not_query_values() {
+    let xml = b"<?xml version=\"1.0\"?>\n<root><item>one</item></root>";
+    let xml_value = "{\"tag\":\"root\",\"attrs\":{},\"children\":[{\"tag\":\"item\",\"attrs\":{},\"children\":[\"one\"]}]}\n";
+    // `.` and `[0]` agree: the root element is the first document value.
+    for expr in [".", ".[0]"] {
+        let output = run_with_stdin(&["query", "--from", "xml", expr], xml);
+        assert_eq!(code(&output), 0, "{expr}: {}", stderr(&output));
+        assert_eq!(stdout(&output), xml_value, "{expr}");
+    }
+
+    let html = b"<!doctype html><html><body><p>x</p></body></html>";
+    let html_value = "{\"tag\":\"html\",\"attrs\":{},\"children\":[{\"tag\":\"body\",\"attrs\":{},\"children\":[{\"tag\":\"p\",\"attrs\":{},\"children\":[\"x\"]}]}]}\n";
+    for expr in [".", ".[0]"] {
+        let output = run_with_stdin(&["query", "--from", "html", expr], html);
+        assert_eq!(code(&output), 0, "{expr}: {}", stderr(&output));
+        assert_eq!(stdout(&output), html_value, "{expr}");
+    }
+
+    // A document with metadata only has no content: nothing, not the prolog.
+    let doctype_only = run_with_stdin(&["query", ".", "--from", "html"], b"<!doctype html>");
+    assert_eq!(code(&doctype_only), 3, "{}", stderr(&doctype_only));
+    assert!(stdout(&doctype_only).is_empty());
+
+    // A multi-document stream keeps one value per document.
+    let stream = run_with_stdin(&["query", ".", "--from", "yaml"], b"a: 1\n---\nb: 2\n");
+    assert_eq!(code(&stream), 0, "{}", stderr(&stream));
+    assert_eq!(stdout(&stream), "{\"a\":1}\n{\"b\":2}\n");
+}
+
+#[test]
+fn render_errors_exit_2() {
+    // `query`: a non-finite float has no JSON projection (F6).
+    let query = run_with_stdin(&["query", ".", "--from", "yaml"], b"a: .inf\n");
+    assert_eq!(code(&query), 2, "{}", stderr(&query));
+    // `fmt`: INI still rejects a lone CR in a value (F11); the exit code is the
+    // render-error contract, not an I/O failure.
+    let fmt = run_with_stdin(&["fmt", "--from", "ini"], b"a = 1\rb = 2\r");
+    assert_eq!(code(&fmt), 2, "{}", stderr(&fmt));
 }
 
 // ---------------------------------------------------------------------------

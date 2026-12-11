@@ -182,13 +182,16 @@ fn comparisons_and_projection_use_the_resolved_value() {
         (".a [. == true]", "true\n"),
         (".b [. == true]", "true\n"),
         (".c [. == 31]", "31\n"),
-        (".d [. > 0]", "inf\n"),
         (".e [. == null]", "null\n"),
     ] {
         let output = run_with_stdin(&["query", "--from", "yaml", expression], data.as_bytes());
         assert_eq!(code(&output), 0, "{expression}: {}", stderr(&output));
         assert_eq!(stdout(&output), expected, "{expression}");
     }
+
+    // The predicate resolves the non-finite value, but JSON cannot print it.
+    let inf = run_with_stdin(&["query", "--from", "yaml", ".d [. > 0]"], data.as_bytes());
+    assert_eq!(code(&inf), 2, "{}", stderr(&inf));
 
     // Projection reads the resolved value, with and without `-r`.
     for (expression, expected) in [(".a", "true\n"), (".c", "31\n"), (".t", "1000\n")] {

@@ -303,24 +303,28 @@ fn root_field_matches_past_a_prolog_or_doctype() {
         stdout(&html_root)
     );
 
-    // `.` is the document root, prolog/doctype included.
+    // `.` is the document content: the prolog/doctype is metadata, not a value.
     let xml_dot = run_with_stdin(&["query", "--from", "xml", "."], xml);
+    assert_eq!(code(&xml_dot), 0, "{}", stderr(&xml_dot));
     assert_eq!(
         stdout(&xml_dot),
-        "<?xml version=\"1.0\"?>{\"tag\":\"root\",\"attrs\":{},\"children\":[{\"tag\":\"item\",\"attrs\":{\"name\":\"alpha\"},\"children\":[\"one\"]}]}\n"
+        "{\"tag\":\"root\",\"attrs\":{},\"children\":[{\"tag\":\"item\",\"attrs\":{\"name\":\"alpha\"},\"children\":[\"one\"]}]}\n"
     );
     let html_dot = run_with_stdin(&["query", "--from", "html", "."], html);
+    assert_eq!(code(&html_dot), 0, "{}", stderr(&html_dot));
     assert!(
-        stdout(&html_dot).starts_with("<!doctype html>{\"tag\":\"html\""),
+        stdout(&html_dot).starts_with("{\"tag\":\"html\""),
         "{}",
         stdout(&html_dot)
     );
 
-    // `[0]` still counts the real first child: the prolog/doctype.
+    // `[0]` indexes that same content: the root element, not the prolog.
     let xml_first = run_with_stdin(&["query", "--from", "xml", ".[0]"], xml);
-    assert_eq!(stdout(&xml_first), "<?xml version=\"1.0\"?>\n");
+    assert_eq!(code(&xml_first), 0, "{}", stderr(&xml_first));
+    assert_eq!(stdout(&xml_first), stdout(&xml_dot));
     let html_first = run_with_stdin(&["query", "--from", "html", ".[0]"], html);
-    assert_eq!(stdout(&html_first), "<!doctype html>\n");
+    assert_eq!(code(&html_first), 0, "{}", stderr(&html_first));
+    assert_eq!(stdout(&html_first), stdout(&html_dot));
 
     // Recursive descent is unchanged by the root rule.
     let xml_name = run_with_stdin(&["query", "--from", "xml", "-r", "..name"], xml);

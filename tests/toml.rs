@@ -124,9 +124,9 @@ fn queries_tables_dotted_keys_and_datetimes() {
     let attribute = run(&["query", ".server | @host", &input]);
     assert_eq!(stdout(&attribute), "\"host\"\n");
 
-    // A Raw datetime keeps its source text.
+    // A Raw datetime keeps its source text, projected as a JSON string.
     let when = run(&["query", ".when", &input]);
-    assert_eq!(stdout(&when), "1979-05-27T07:32:00Z\n");
+    assert_eq!(stdout(&when), "\"1979-05-27T07:32:00Z\"\n");
 
     let mixed = run(&["query", ".mixed", &input]);
     assert_eq!(stdout(&mixed), "[1,2.5,\"three\"]\n");
@@ -136,15 +136,15 @@ fn queries_tables_dotted_keys_and_datetimes() {
 fn comparisons_and_projection_use_the_resolved_value() {
     let data = "a = 1_000\nb = 0x1f\nc = inf\n";
 
-    for (expression, expected) in [
-        (".a [. == 1000]", "1000\n"),
-        (".b [. == 31]", "31\n"),
-        (".c [. > 0]", "inf\n"),
-    ] {
+    for (expression, expected) in [(".a [. == 1000]", "1000\n"), (".b [. == 31]", "31\n")] {
         let output = run_with_stdin(&["query", "--from", "toml", expression], data.as_bytes());
         assert_eq!(code(&output), 0, "{expression}: {}", stderr(&output));
         assert_eq!(stdout(&output), expected, "{expression}");
     }
+
+    // The predicate resolves the non-finite value, but JSON cannot print it.
+    let inf = run_with_stdin(&["query", "--from", "toml", ".c [. > 0]"], data.as_bytes());
+    assert_eq!(code(&inf), 2, "{}", stderr(&inf));
 
     for (expression, expected) in [(".a", "1000\n"), (".b", "31\n")] {
         let plain = run_with_stdin(&["query", "--from", "toml", expression], data.as_bytes());

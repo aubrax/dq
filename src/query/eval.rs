@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 
 use crate::core::doc::{Doc, Lit as NodeLit, Node, NodeId};
-use crate::core::traverse::{each, pairs, tag_name, text};
+use crate::core::traverse::{content, each, pairs, tag_name, text};
 
 use super::{Condition, Lit, Op, Program, QueryError, Step};
 
@@ -23,6 +23,22 @@ use super::{Condition, Lit, Op, Program, QueryError, Step};
 pub fn eval(doc: &Doc, program: &Program) -> Result<Vec<NodeId>, QueryError> {
     let mut frontier = vec![document_value(doc)];
     for stage in &program.stages {
+        // `.` alone at the root is the document content, one value per
+        // document. When the stage continues (`.root`, `.[0]`), the root stays
+        // so its `field`/`index` steps can address the content list.
+        if matches!(stage.as_slice(), [Step::Identity]) {
+            frontier = frontier
+                .into_iter()
+                .flat_map(|id| {
+                    if matches!(doc.node(id), Some(Node::Root { .. })) {
+                        content(doc, id)
+                    } else {
+                        vec![id]
+                    }
+                })
+                .collect();
+            continue;
+        }
         frontier = eval_steps(doc, frontier, stage)?;
     }
     Ok(frontier)
@@ -46,27 +62,18 @@ fn eval_steps(
 
 /// The document's value. A leading prolog, doctype or comment is metadata: in
 /// that case the value is the synthetic root, so `.name` can match the real
-/// element while `[0]` still counts the metadata as the first child. When the
-/// first child is already a value (JSON documents, or markup without a
-/// prolog), evaluation starts there and nothing changes.
+/// element while `.` and `[i]` see the content list ([`content`]). When the
+/// single content value is already the first child (JSON documents, or markup
+/// without a prolog), evaluation starts there and nothing changes. A stream
+/// with several documents also starts at the root, so `.` yields one value per
+/// document.
 fn document_value(doc: &Doc) -> NodeId {
-    match doc.node(doc.root) {
-        Some(Node::Root { children }) => match children.first() {
-            Some(&first)
-                if matches!(
-                    doc.node(first),
-                    Some(
-                        Node::Map { .. }
-                            | Node::Seq { .. }
-                            | Node::Elem { .. }
-                            | Node::Scalar { .. }
-                    )
-                ) =>
-            {
-                first
-            }
-            _ => doc.root,
-        },
+    let Some(Node::Root { children }) = doc.node(doc.root) else {
+        return doc.root;
+    };
+    let values = content(doc, doc.root);
+    match values.as_slice() {
+        [only] if children.first() == Some(only) => *only,
         _ => doc.root,
     }
 }
@@ -145,9 +152,14 @@ fn field(doc: &Doc, id: NodeId, name: &str, out: &mut Vec<NodeId>) {
     }
 }
 
-/// `[i]` over the same logical child list `[]` walks.
+/// `[i]` over the same document content `.` yields at the root, and over the
+/// logical child list `[]` walks elsewhere.
 fn index(doc: &Doc, id: NodeId, position: i64, out: &mut Vec<NodeId>) {
-    let children = each(doc, id);
+    let children = if matches!(doc.node(id), Some(Node::Root { .. })) {
+        content(doc, id)
+    } else {
+        each(doc, id)
+    };
     let len = i64::try_from(children.len()).unwrap_or(i64::MAX);
     let target = if position < 0 {
         len + position

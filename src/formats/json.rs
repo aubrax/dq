@@ -83,10 +83,20 @@ fn write_node(
         .ok_or_else(|| RenderError::new("node is outside the document"))?;
     match node {
         Node::Root { children } => {
-            // Strict JSON has exactly one value here; render any extras in order.
-            for (index, &child) in children.iter().enumerate() {
+            // A root holding bare pairs (an INI document) is one mapping, so it
+            // projects as an object. Otherwise render the values in order.
+            if children
+                .iter()
+                .any(|&child| matches!(doc.node(child), Some(Node::Pair { .. })))
+            {
+                return write_members(doc, children, roles, writer, "root child is not a pair");
+            }
+            // `.` at the root is the document content: prolog, doctype and
+            // comments are metadata, and a stream keeps one value per document.
+            for (index, &child) in crate::core::traverse::content(doc, id).iter().enumerate() {
                 if index > 0 {
-                    writer.nl();
+                    // A stream keeps one JSON value per document, even minified.
+                    writer.text("\n");
                 }
                 write_node(doc, child, roles, writer)?;
             }
@@ -95,48 +105,29 @@ fn write_node(
         Node::Seq { children } => {
             writer.tok(TokKind::Punct, "[");
             writer.enter();
-            for (index, &child) in children.iter().enumerate() {
-                if index > 0 {
-                    writer.tok(TokKind::Punct, ",");
-                }
-                writer.nl();
-                write_node(doc, child, roles, writer)?;
-            }
-            writer.leave();
-            if !children.is_empty() {
-                writer.nl();
-            }
-            writer.tok(TokKind::Punct, "]");
-            Ok(())
-        }
-        Node::Map { children } => {
-            writer.tok(TokKind::Punct, "{");
-            writer.enter();
             let mut first = true;
             for &child in children {
-                let Some(Node::Pair { key, value }) = doc.node(child) else {
-                    return Err(RenderError::new("map child is not a pair"));
-                };
+                // A comment is not a value: it emits nothing and adds no comma.
+                if matches!(doc.node(child), Some(Node::Comment { .. })) {
+                    continue;
+                }
                 if first {
                     first = false;
                 } else {
                     writer.tok(TokKind::Punct, ",");
                 }
                 writer.nl();
-                writer.tok(
-                    roles.kind(*key).unwrap_or(TokKind::Str),
-                    &render::quote_str(&doc.leaf_text(*key).unwrap_or_default()),
-                );
-                writer.tok(TokKind::Punct, ":");
-                writer.space();
-                write_node(doc, *value, roles, writer)?;
+                write_node(doc, child, roles, writer)?;
             }
             writer.leave();
             if !first {
                 writer.nl();
             }
-            writer.tok(TokKind::Punct, "}");
+            writer.tok(TokKind::Punct, "]");
             Ok(())
+        }
+        Node::Map { children } => {
+            write_members(doc, children, roles, writer, "map child is not a pair")
         }
         Node::Scalar { kind, .. } => {
             let text = scalar_text(doc, id)?;
@@ -150,8 +141,9 @@ fn write_node(
             }
             Ok(())
         }
-        Node::Raw { kind, span } => {
-            writer.tok(*kind, doc.slice(*span));
+        Node::Raw { span, .. } => {
+            // The projection table: a raw token is a JSON string of its text.
+            writer.tok(TokKind::Str, &render::quote_str(doc.slice(*span)));
             Ok(())
         }
         Node::Comment { .. } => Ok(()),
@@ -210,15 +202,22 @@ fn write_node(
             writer.space();
             writer.tok(TokKind::Punct, "[");
             writer.enter();
-            for (index, &child) in children.iter().enumerate() {
-                if index > 0 {
+            let mut first = true;
+            for &child in children {
+                // Comments emit nothing and must not create a separator.
+                if matches!(doc.node(child), Some(Node::Comment { .. })) {
+                    continue;
+                }
+                if first {
+                    first = false;
+                } else {
                     writer.tok(TokKind::Punct, ",");
                 }
                 writer.nl();
                 write_node(doc, child, roles, writer)?;
             }
             writer.leave();
-            if !children.is_empty() {
+            if !first {
                 writer.nl();
             }
             writer.tok(TokKind::Punct, "]");
@@ -228,6 +227,47 @@ fn write_node(
             Ok(())
         }
     }
+}
+
+/// Write a `Pair` children list as a JSON object, skipping comments. Any other
+/// node kind is a structural error (`error` names the container).
+fn write_members(
+    doc: &Doc,
+    children: &[NodeId],
+    roles: &Roles,
+    writer: &mut Writer<'_>,
+    error: &'static str,
+) -> Result<(), RenderError> {
+    writer.tok(TokKind::Punct, "{");
+    writer.enter();
+    let mut first = true;
+    for &child in children {
+        let Some(Node::Pair { key, value }) = doc.node(child) else {
+            if matches!(doc.node(child), Some(Node::Comment { .. })) {
+                continue;
+            }
+            return Err(RenderError::new(error));
+        };
+        if first {
+            first = false;
+        } else {
+            writer.tok(TokKind::Punct, ",");
+        }
+        writer.nl();
+        writer.tok(
+            roles.kind(*key).unwrap_or(TokKind::Str),
+            &render::quote_str(&doc.leaf_text(*key).unwrap_or_default()),
+        );
+        writer.tok(TokKind::Punct, ":");
+        writer.space();
+        write_node(doc, *value, roles, writer)?;
+    }
+    writer.leave();
+    if !first {
+        writer.nl();
+    }
+    writer.tok(TokKind::Punct, "}");
+    Ok(())
 }
 
 /// The literal a scalar projects to, without string quoting: decoded text for
@@ -252,6 +292,14 @@ pub fn scalar_text<'a>(doc: &'a Doc, id: NodeId) -> Result<Cow<'a, str>, RenderE
             }
         }
         Lit::Float(value) => {
+            // JSON has no `inf`/`nan`; such a value is a render error, never
+            // invalid output. YAML/TOML keep their native spelling.
+            if !value.is_finite() {
+                return Err(RenderError::new(format!(
+                    "non-finite float {} has no JSON representation",
+                    format_float(*value)
+                )));
+            }
             let source = doc.slice(*span);
             if json_number(source) && source.parse::<f64>().ok() == Some(*value) {
                 Cow::Borrowed(source)

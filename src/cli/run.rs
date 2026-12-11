@@ -366,7 +366,7 @@ fn cmd_fmt(args: &[String]) -> i32 {
         };
         if let Err(err) = rendered {
             eprintln!("dq: {}: {err}", label_for(input));
-            return EXIT_IO;
+            return EXIT_PARSE;
         }
         let mut text = plain.into_string();
         text.push('\n');
@@ -698,7 +698,7 @@ fn cmd_query(args: &[String]) -> i32 {
             };
             if let Err(err) = rendered {
                 eprintln!("dq: {}: {err}", label_for(input));
-                return EXIT_IO;
+                return EXIT_PARSE;
             }
             let mut line = plain.into_string();
             line.push('\n');

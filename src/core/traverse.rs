@@ -21,6 +21,33 @@ pub fn each(doc: &Doc, id: NodeId) -> Vec<NodeId> {
     }
 }
 
+/// The document content a query sees at the synthetic root. Prolog, doctype
+/// and comment children are metadata, not content. A root whose children are
+/// bare pairs (an INI document) is one mapping value; otherwise the result is
+/// one value per document, in document order (multi-document YAML).
+pub fn content(doc: &Doc, id: NodeId) -> Vec<NodeId> {
+    if !matches!(doc.node(id), Some(Node::Root { .. })) {
+        return each(doc, id);
+    }
+    let children = doc.children(id);
+    if children
+        .iter()
+        .any(|&child| matches!(doc.node(child), Some(Node::Pair { .. })))
+    {
+        return vec![id];
+    }
+    children
+        .iter()
+        .copied()
+        .filter(|&child| {
+            !matches!(
+                doc.node(child),
+                Some(Node::Comment { .. } | Node::Raw { .. })
+            )
+        })
+        .collect()
+}
+
 /// Keys and values of a map, in document order. Duplicate keys are kept.
 pub fn pairs(doc: &Doc, map: NodeId) -> impl Iterator<Item = (NodeId, NodeId)> + '_ {
     doc.children(map)
