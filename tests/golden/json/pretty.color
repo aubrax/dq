@@ -1,0 +1,13 @@
+{
+  [1m[36m"name"[0m: [32m"dq"[0m,
+  [1m[36m"tags"[0m: [
+    [32m"json"[0m,
+    [32m"query"[0m
+  ],
+  [1m[36m"nested"[0m: {
+    [1m[36m"on"[0m: [33mtrue[0m,
+    [1m[36m"off"[0m: [33mfalse[0m,
+    [1m[36m"nil"[0m: [2m[35mnull[0m
+  },
+  [1m[36m"n"[0m: [35m-0.5e2[0m
+}

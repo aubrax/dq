@@ -1,13 +1,14 @@
-//! Hand-written command line: two commands, explicit exit codes.
+//! Hand-written command line: four commands, explicit exit codes.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 
 use crate::core::doc::Doc;
-use crate::core::sink::PlainSink;
+use crate::core::sink::{AnsiSink, PlainSink, Sink};
+use crate::core::traverse;
 use crate::formats::{self, Format, ParseOpts};
 use crate::query::{eval, print};
-use crate::render::{RenderOpts, Style};
+use crate::render::{RenderOpts, Style, theme};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_USAGE: i32 = 1;
@@ -16,17 +17,50 @@ pub const EXIT_EMPTY: i32 = 3;
 pub const EXIT_IO: i32 = 4;
 
 const USAGE: &str = "\
-dq - jq for many formats (M1: JSON)
+dq - jq for many formats (M2: JSON with colour)
 
 usage:
-  dq fmt   [--from F] [--minify | --indent N] [FILE... | -]
-  dq query [--from F] [-r | --raw] EXPR [FILE... | -]
+  dq fmt     [--from F] [--color WHEN] [--minify | --indent N] [FILE... | -]
+  dq query   [--from F] [--color WHEN] [-r | --raw] EXPR [FILE... | -]
+  dq hl      [--from F] [--color WHEN] [FILE... | -]
+  dq formats
   dq --help | --version
 
-FILE '-' or no FILE reads standard input. The format comes from --from, else
-the file extension, else from the input itself.
+WHEN is auto (default), always or never. FILE '-' or no FILE reads standard
+input. The format comes from --from, else the file extension, else from the
+input itself.
 
 exit codes: 0 ok, 1 usage, 2 parse error, 3 empty query result, 4 I/O error";
+
+/// When to emit ANSI colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorChoice {
+    Auto,
+    Always,
+    Never,
+}
+
+impl ColorChoice {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "always" => Some(Self::Always),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    fn enabled(self) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => {
+                let dumb = std::env::var("TERM").is_ok_and(|term| term == "dumb");
+                io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() && !dumb
+            }
+        }
+    }
+}
 
 /// Entry point: dispatch on the command and turn the result into an exit code.
 pub fn run<I: IntoIterator<Item = String>>(args: I) -> i32 {
@@ -45,6 +79,8 @@ pub fn run<I: IntoIterator<Item = String>>(args: I) -> i32 {
         }
         "fmt" => cmd_fmt(rest),
         "query" => cmd_query(rest),
+        "hl" => cmd_hl(rest),
+        "formats" => cmd_formats(rest),
         other if other.starts_with('-') => usage_error(&format!("unknown option '{other}'")),
         other => usage_error(&format!("unknown command '{other}'")),
     }
@@ -60,6 +96,8 @@ fn usage_error(message: &str) -> i32 {
 struct Loaded {
     doc: Doc,
     format: &'static dyn Format,
+    /// The text as read, before a parser strips a BOM or normalises it.
+    raw: String,
 }
 
 /// Read one input, decode it, pick a format, parse. The returned exit code on
@@ -82,7 +120,11 @@ fn load_document(input: &str, forced: Option<&'static dyn Format>) -> Result<Loa
     };
     let format = forced.unwrap_or_else(|| detect_for(input, text.as_bytes()));
     match format.parse(&text, &ParseOpts::default()) {
-        Ok(doc) => Ok(Loaded { doc, format }),
+        Ok(doc) => Ok(Loaded {
+            doc,
+            format,
+            raw: text,
+        }),
         Err(err) => {
             eprintln!("dq: {label}: {err}");
             Err(EXIT_PARSE)
@@ -116,11 +158,20 @@ fn detect_for(input: &str, bytes: &[u8]) -> &'static dyn Format {
 
 fn resolve_format(name: Option<&str>) -> Result<Option<&'static dyn Format>, String> {
     match name {
-        Some(name) => formats::by_name(name)
-            .map(Some)
-            .ok_or_else(|| format!("unknown format '{name}'")),
+        Some(name) => formats::by_name(name).map(Some).ok_or_else(|| {
+            let valid: Vec<&str> = formats::formats()
+                .iter()
+                .map(|format| format.name())
+                .collect();
+            format!("unknown format '{name}' (valid: {})", valid.join(", "))
+        }),
         None => Ok(None),
     }
+}
+
+fn parse_color(value: &str) -> Result<ColorChoice, String> {
+    ColorChoice::parse(value)
+        .ok_or_else(|| format!("--color needs auto, always or never, not '{value}'"))
 }
 
 fn inputs(files: Vec<String>) -> Vec<String> {
@@ -133,6 +184,7 @@ fn inputs(files: Vec<String>) -> Vec<String> {
 
 fn cmd_fmt(args: &[String]) -> i32 {
     let mut from: Option<String> = None;
+    let mut color = ColorChoice::Auto;
     let mut minify = false;
     let mut indent: Option<usize> = None;
     let mut files: Vec<String> = Vec::new();
@@ -159,6 +211,22 @@ fn cmd_fmt(args: &[String]) -> i32 {
             }
         } else if let Some(value) = arg.strip_prefix("--from=") {
             from = Some(value.to_string());
+        } else if arg == "--color" {
+            match args.get(index + 1) {
+                Some(value) => match parse_color(value) {
+                    Ok(choice) => {
+                        color = choice;
+                        index += 1;
+                    }
+                    Err(err) => return usage_error(&err),
+                },
+                None => return usage_error("--color needs a value"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--color=") {
+            match parse_color(value) {
+                Ok(choice) => color = choice,
+                Err(err) => return usage_error(&err),
+            }
         } else if arg == "--minify" {
             if indent.is_some() {
                 return usage_error("--minify conflicts with --indent");
@@ -209,17 +277,24 @@ fn cmd_fmt(args: &[String]) -> i32 {
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let color = color.enabled();
     for input in &inputs(files) {
-        let Loaded { doc, format } = match load_document(input, forced) {
+        let Loaded { doc, format, .. } = match load_document(input, forced) {
             Ok(loaded) => loaded,
             Err(code) => return code,
         };
-        let mut sink = PlainSink::new();
-        if let Err(err) = format.render(&doc, &opts, &mut sink) {
+        let mut plain = PlainSink::new();
+        let rendered = if color {
+            let mut sink = AnsiSink::new(&mut plain, &theme::DEFAULT);
+            format.render(&doc, &opts, &mut sink)
+        } else {
+            format.render(&doc, &opts, &mut plain)
+        };
+        if let Err(err) = rendered {
             eprintln!("dq: {}: {err}", label_for(input));
             return EXIT_IO;
         }
-        let mut text = sink.into_string();
+        let mut text = plain.into_string();
         text.push('\n');
         if let Err(err) = out.write_all(text.as_bytes()) {
             eprintln!("dq: {err}");
@@ -235,6 +310,7 @@ fn cmd_fmt(args: &[String]) -> i32 {
 
 fn cmd_query(args: &[String]) -> i32 {
     let mut from: Option<String> = None;
+    let mut color = ColorChoice::Auto;
     let mut raw = false;
     let mut files: Vec<String> = Vec::new();
     let mut expr: Option<String> = None;
@@ -262,6 +338,22 @@ fn cmd_query(args: &[String]) -> i32 {
             }
         } else if let Some(value) = arg.strip_prefix("--from=") {
             from = Some(value.to_string());
+        } else if arg == "--color" {
+            match args.get(index + 1) {
+                Some(value) => match parse_color(value) {
+                    Ok(choice) => {
+                        color = choice;
+                        index += 1;
+                    }
+                    Err(err) => return usage_error(&err),
+                },
+                None => return usage_error("--color needs a value"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--color=") {
+            match parse_color(value) {
+                Ok(choice) => color = choice,
+                Err(err) => return usage_error(&err),
+            }
         } else if arg == "-r" || arg == "--raw" {
             raw = true;
         } else if arg == "-" {
@@ -294,6 +386,7 @@ fn cmd_query(args: &[String]) -> i32 {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let mut total = 0_usize;
+    let color = color.enabled();
     for input in &inputs(files) {
         let Loaded { doc, .. } = match load_document(input, forced) {
             Ok(loaded) => loaded,
@@ -301,12 +394,18 @@ fn cmd_query(args: &[String]) -> i32 {
         };
         for id in eval::eval(&doc, &program) {
             total += 1;
-            let mut sink = PlainSink::new();
-            if let Err(err) = print::write_result(&doc, id, raw, &mut sink) {
+            let mut plain = PlainSink::new();
+            let rendered = if color {
+                let mut sink = AnsiSink::new(&mut plain, &theme::DEFAULT);
+                print::write_result(&doc, id, raw, &mut sink)
+            } else {
+                print::write_result(&doc, id, raw, &mut plain)
+            };
+            if let Err(err) = rendered {
                 eprintln!("dq: {}: {err}", label_for(input));
                 return EXIT_IO;
             }
-            let mut line = sink.into_string();
+            let mut line = plain.into_string();
             line.push('\n');
             if let Err(err) = out.write_all(line.as_bytes()) {
                 eprintln!("dq: {err}");
@@ -319,4 +418,140 @@ fn cmd_query(args: &[String]) -> i32 {
         return EXIT_IO;
     }
     if total == 0 { EXIT_EMPTY } else { EXIT_OK }
+}
+
+fn cmd_hl(args: &[String]) -> i32 {
+    let mut from: Option<String> = None;
+    let mut color = ColorChoice::Auto;
+    let mut files: Vec<String> = Vec::new();
+    let mut rest_is_file = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if rest_is_file {
+            files.push(arg.to_string());
+        } else if arg == "--" {
+            rest_is_file = true;
+        } else if arg == "-" {
+            files.push(arg.to_string());
+        } else if arg == "-h" || arg == "--help" {
+            println!("{USAGE}");
+            return EXIT_OK;
+        } else if arg == "--from" {
+            match args.get(index + 1) {
+                Some(value) => {
+                    from = Some(value.clone());
+                    index += 1;
+                }
+                None => return usage_error("--from needs a format name"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--from=") {
+            from = Some(value.to_string());
+        } else if arg == "--color" {
+            match args.get(index + 1) {
+                Some(value) => match parse_color(value) {
+                    Ok(choice) => {
+                        color = choice;
+                        index += 1;
+                    }
+                    Err(err) => return usage_error(&err),
+                },
+                None => return usage_error("--color needs a value"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--color=") {
+            match parse_color(value) {
+                Ok(choice) => color = choice,
+                Err(err) => return usage_error(&err),
+            }
+        } else if arg.starts_with('-') {
+            return usage_error(&format!("unknown option '{arg}'"));
+        } else {
+            files.push(arg.to_string());
+        }
+        index += 1;
+    }
+
+    let forced = match resolve_format(from.as_deref()) {
+        Ok(format) => format,
+        Err(err) => return usage_error(&err),
+    };
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let color = color.enabled();
+    for input in &inputs(files) {
+        let Loaded { doc, format, raw } = match load_document(input, forced) {
+            Ok(loaded) => loaded,
+            Err(code) => return code,
+        };
+        let mut plain = PlainSink::new();
+        if color {
+            let mut sink = AnsiSink::new(&mut plain, &theme::DEFAULT);
+            highlight(&doc, format, &mut sink);
+        } else {
+            highlight(&doc, format, &mut plain);
+        }
+        let mut text = String::new();
+        if raw.starts_with('\u{feff}') && !doc.src.starts_with('\u{feff}') {
+            text.push('\u{feff}');
+        }
+        text.push_str(&plain.into_string());
+        if let Err(err) = out.write_all(text.as_bytes()) {
+            eprintln!("dq: {err}");
+            return EXIT_IO;
+        }
+    }
+    if let Err(err) = out.flush() {
+        eprintln!("dq: {err}");
+        return EXIT_IO;
+    }
+    EXIT_OK
+}
+
+/// Walk every leaf span in document order, writing gaps verbatim and tokens
+/// with the format's own classification. Bytes already emitted are skipped, so
+/// overlapping spans cannot duplicate output.
+fn highlight(doc: &Doc, format: &'static dyn Format, sink: &mut dyn Sink) {
+    let mut ids = Vec::new();
+    traverse::leaves(doc, doc.root, &mut ids);
+    let mut cursor = 0_usize;
+    for id in ids {
+        let span = doc.span(id);
+        let start = span.start as usize;
+        let end = span.end as usize;
+        if start > end || end > doc.src.len() || start < cursor {
+            continue;
+        }
+        if let Some(gap) = doc.src.get(cursor..start) {
+            sink.text(gap);
+        }
+        sink.tok(format.tok(doc, id), doc.slice(span));
+        cursor = end;
+    }
+    if let Some(tail) = doc.src.get(cursor..) {
+        sink.text(tail);
+    }
+}
+
+fn cmd_formats(args: &[String]) -> i32 {
+    if let Some(arg) = args.first() {
+        return usage_error(&format!("formats takes no arguments, got '{arg}'"));
+    }
+    let mut list = formats::formats().to_vec();
+    list.sort_by_key(|format| format.name());
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    for format in list {
+        let aliases = format.aliases().join(",");
+        let extensions = format.extensions().join(",");
+        if let Err(err) = writeln!(out, "{} {} {}", format.name(), aliases, extensions) {
+            eprintln!("dq: {err}");
+            return EXIT_IO;
+        }
+    }
+    if let Err(err) = out.flush() {
+        eprintln!("dq: {err}");
+        return EXIT_IO;
+    }
+    EXIT_OK
 }

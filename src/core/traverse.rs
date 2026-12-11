@@ -59,6 +59,37 @@ pub fn text(doc: &Doc, id: NodeId) -> Option<Cow<'_, str>> {
     doc.leaf_text(id)
 }
 
+/// Every leaf node (scalar, comment, raw) below `id`, in document order.
+pub fn leaves(doc: &Doc, id: NodeId, out: &mut Vec<NodeId>) {
+    match doc.node(id) {
+        Some(Node::Scalar { .. } | Node::Comment { .. } | Node::Raw { .. }) => out.push(id),
+        Some(Node::Pair { key, value }) => {
+            leaves(doc, *key, out);
+            leaves(doc, *value, out);
+        }
+        Some(Node::Root { children } | Node::Map { children } | Node::Seq { children }) => {
+            for &child in children {
+                leaves(doc, child, out);
+            }
+        }
+        Some(Node::Elem {
+            name,
+            attrs,
+            children,
+            ..
+        }) => {
+            leaves(doc, *name, out);
+            for &attr in attrs {
+                leaves(doc, attr, out);
+            }
+            for &child in children {
+                leaves(doc, child, out);
+            }
+        }
+        None => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
