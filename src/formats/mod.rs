@@ -5,6 +5,7 @@
 
 pub mod html;
 pub mod json;
+pub mod toml;
 pub mod xml;
 
 use std::path::Path;
@@ -71,7 +72,8 @@ pub trait Format: Send + Sync {
 static JSON: json::Json = json::Json;
 static XML: xml::Xml = xml::Xml;
 static HTML: html::Html = html::Html;
-static FORMATS: [&'static dyn Format; 3] = [&JSON, &XML, &HTML];
+static TOML: toml::Toml = toml::Toml;
+static FORMATS: [&'static dyn Format; 4] = [&JSON, &XML, &HTML, &TOML];
 
 /// Every registered format.
 pub fn formats() -> &'static [&'static dyn Format] {
@@ -118,12 +120,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_knows_json_xml_and_html() {
-        assert_eq!(formats().len(), 3);
+    fn registry_knows_json_xml_html_and_toml() {
+        assert_eq!(formats().len(), 4);
         assert_eq!(by_name("json").map(|format| format.name()), Some("json"));
         assert_eq!(by_name("JSON").map(|format| format.name()), Some("json"));
         assert_eq!(by_name("xml").map(|format| format.name()), Some("xml"));
         assert_eq!(by_name("HTML").map(|format| format.name()), Some("html"));
+        assert_eq!(by_name("toml").map(|format| format.name()), Some("toml"));
         assert!(by_name("yaml").is_none());
     }
 
@@ -144,6 +147,14 @@ mod tests {
         assert_eq!(
             detect(Some(Path::new("doc.htm")), b"not html").map(|format| format.name()),
             Some("html")
+        );
+        assert_eq!(
+            detect(Some(Path::new("doc.toml")), b"not toml").map(|format| format.name()),
+            Some("toml")
+        );
+        assert_eq!(
+            detect(None, b"# note\nname = 1").map(|format| format.name()),
+            Some("toml")
         );
         assert_eq!(
             detect(None, b"<?xml version=\"1.0\"?>\n<root/>").map(|format| format.name()),

@@ -1,0 +1,36 @@
+[2m[36m# top comment[0m
+[1m[36mtitle[0m = [32m"TOML example"[0m
+[1m[36mcount[0m = [35m42[0m
+[1m[36mratio[0m = [35m3.14[0m
+[1m[36menabled[0m = [33mtrue[0m
+[1m[36mhex[0m = [35m0xDEAD_BEEF[0m
+[1m[36moct[0m = [35m0o755[0m
+[1m[36mbin[0m = [35m0b1101[0m
+[1m[36mbig[0m = [35m1_000_000[0m
+[1m[36mwhen[0m = 1979-05-27T07:32:00Z
+[1m[36mlocal_date[0m = 1979-05-27
+[1m[36mclock[0m = 07:32:00
+[1m[36mescaped[0m = [32m"tab:\there\nnewline"[0m
+[1m[36mmixed[0m = [[35m1[0m, [35m2.5[0m, [32m"three"[0m]
+[1m[36mnested[0m = { [1m[36mx[0m = [35m1[0m, [1m[36my[0m = [32m"two"[0m }
+[1m[36m"quoted key"[0m = [32m"spaced"[0m
+[1m[36mmulti[0m = [32m"line one\nline two continued\n"[0m
+
+[[1m[36mdotted[0m]
+
+[[1m[36mdotted[0m.[1m[36mkey[0m]
+[1m[36mpath[0m = [32m"deep"[0m
+
+[[1m[36mserver[0m]
+[2m[36m# section comment[0m
+[1m[36mhost[0m = [32m"localhost"[0m
+[1m[36mport[0m = [35m8080[0m
+
+[[1m[36mserver[0m.[1m[36mtls[0m]
+[1m[36menabled[0m = [33mtrue[0m
+
+[[[1m[36mitems[0m]]
+[1m[36mname[0m = [32m"alpha"[0m
+
+[[[1m[36mitems[0m]]
+[1m[36mname[0m = [32m"beta"[0m

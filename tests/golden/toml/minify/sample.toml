@@ -1,0 +1,28 @@
+title="TOML example"
+count=42
+ratio=3.14
+enabled=true
+hex=0xDEAD_BEEF
+oct=0o755
+bin=0b1101
+big=1_000_000
+when=1979-05-27T07:32:00Z
+local_date=1979-05-27
+clock=07:32:00
+escaped="tab:\there\nnewline"
+mixed=[1,2.5,"three"]
+nested={x=1,y="two"}
+"quoted key"="spaced"
+multi="line one\nline two continued\n"
+[dotted]
+[dotted.key]
+path="deep"
+[server]
+host="localhost"
+port=8080
+[server.tls]
+enabled=true
+[[items]]
+name="alpha"
+[[items]]
+name="beta"
