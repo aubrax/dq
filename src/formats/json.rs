@@ -156,7 +156,77 @@ fn write_node(
         }
         Node::Comment { .. } => Ok(()),
         Node::Pair { .. } => Err(RenderError::new("cannot render a bare pair")),
-        Node::Elem { .. } => Err(RenderError::new("json cannot render an element node")),
+        Node::Elem {
+            name,
+            attrs,
+            children,
+            ..
+        } => {
+            // The tree-to-JSON projection: `{"tag":…,"attrs":{…},"children":[…]}`.
+            // It is the contract query results use for element nodes and the
+            // projection later formats (HTML, XML) will reuse.
+            writer.tok(TokKind::Punct, "{");
+            writer.enter();
+            writer.nl();
+            writer.tok(TokKind::Key, "\"tag\"");
+            writer.tok(TokKind::Punct, ":");
+            writer.space();
+            write_node(doc, *name, roles, writer)?;
+            writer.tok(TokKind::Punct, ",");
+            writer.nl();
+            writer.tok(TokKind::Key, "\"attrs\"");
+            writer.tok(TokKind::Punct, ":");
+            writer.space();
+            writer.tok(TokKind::Punct, "{");
+            writer.enter();
+            let mut first = true;
+            for &attribute in attrs {
+                let Some(Node::Pair { key, value }) = doc.node(attribute) else {
+                    return Err(RenderError::new("attribute is not a pair"));
+                };
+                if first {
+                    first = false;
+                } else {
+                    writer.tok(TokKind::Punct, ",");
+                }
+                writer.nl();
+                writer.tok(
+                    roles.kind(*key).unwrap_or(TokKind::Str),
+                    &render::quote_str(&doc.leaf_text(*key).unwrap_or_default()),
+                );
+                writer.tok(TokKind::Punct, ":");
+                writer.space();
+                write_node(doc, *value, roles, writer)?;
+            }
+            writer.leave();
+            if !first {
+                writer.nl();
+            }
+            writer.tok(TokKind::Punct, "}");
+            writer.tok(TokKind::Punct, ",");
+            writer.nl();
+            writer.tok(TokKind::Key, "\"children\"");
+            writer.tok(TokKind::Punct, ":");
+            writer.space();
+            writer.tok(TokKind::Punct, "[");
+            writer.enter();
+            for (index, &child) in children.iter().enumerate() {
+                if index > 0 {
+                    writer.tok(TokKind::Punct, ",");
+                }
+                writer.nl();
+                write_node(doc, child, roles, writer)?;
+            }
+            writer.leave();
+            if !children.is_empty() {
+                writer.nl();
+            }
+            writer.tok(TokKind::Punct, "]");
+            writer.leave();
+            writer.nl();
+            writer.tok(TokKind::Punct, "}");
+            Ok(())
+        }
     }
 }
 

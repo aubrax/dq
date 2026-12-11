@@ -1,76 +1,47 @@
-//! Parse and evaluate the jq-inspired expression language.
+//! Evaluation: a frontier of node ids carried through the steps of each stage
+//! in document order. Nodes are never invented: a missing child yields nothing.
 //!
-//! Milestone 1 supports only `.`, `.name`, `[]`, `[i]` and `|`. Evaluation is a
-//! frontier of node ids carried through the stages in document order.
+//! Semantics follow jq where the format-neutral tree allows it:
+//!
+//! * `.name` reads map pairs by key text and, on an element, an attribute of
+//!   that name, falling back to child elements with that tag name.
+//! * `[]`, `.*` and `[i]` share one logical child list: sequence elements, map
+//!   values, root children and element children.
+//! * `..` visits a node and its descendants depth-first, pre-order, once each.
+//! * `[ path op lit ]` keeps a node when `path` relative to it yields any
+//!   scalar that satisfies the comparison.
 
-use std::fmt;
+use std::borrow::Cow;
 
-use crate::core::doc::{Doc, Node, NodeId};
-use crate::core::traverse::{each, pairs, text};
+use crate::core::doc::{Doc, Node, NodeId, ScalarKind};
+use crate::core::traverse::{each, pairs, tag_name, text};
 
-/// One step of a pipeline stage.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Step {
-    /// `.` - the node itself.
-    Identity,
-    /// `.name` - map pairs whose key is `name`.
-    Field(String),
-    /// `[]` - every logical child.
-    Each,
-    /// `[i]` - sequence index, negative counts from the end.
-    Index(i64),
-}
-
-/// A pipeline: each stage is a sequence of steps applied to the whole frontier.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Program {
-    pub stages: Vec<Vec<Step>>,
-}
-
-/// A malformed query expression.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QueryError {
-    pub msg: String,
-}
-
-impl QueryError {
-    fn new(msg: impl Into<String>) -> Self {
-        Self { msg: msg.into() }
-    }
-}
-
-impl fmt::Display for QueryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.msg)
-    }
-}
-
-impl std::error::Error for QueryError {}
-
-/// Parse an expression such as `.items[-1].name | .id`.
-pub fn parse(expr: &str) -> Result<Program, QueryError> {
-    ExprParser {
-        src: expr,
-        bytes: expr.as_bytes(),
-        pos: 0,
-    }
-    .parse_program()
-}
+use super::{Condition, Lit, Op, Program, QueryError, Step};
 
 /// Evaluate a program against a document. The result is in document order and
 /// may be empty.
-pub fn eval(doc: &Doc, program: &Program) -> Vec<NodeId> {
+pub fn eval(doc: &Doc, program: &Program) -> Result<Vec<NodeId>, QueryError> {
     let mut frontier = vec![document_value(doc)];
     for stage in &program.stages {
-        for step in stage {
-            let mut next = Vec::new();
-            for &id in &frontier {
-                apply(doc, id, step, &mut next);
-            }
-            frontier = next;
-        }
+        frontier = eval_steps(doc, frontier, stage)?;
     }
-    frontier
+    Ok(frontier)
+}
+
+/// Apply `steps` to `frontier`, one step at a time, folding left to right.
+fn eval_steps(
+    doc: &Doc,
+    mut frontier: Vec<NodeId>,
+    steps: &[Step],
+) -> Result<Vec<NodeId>, QueryError> {
+    for step in steps {
+        let mut next = Vec::new();
+        for id in frontier {
+            apply(doc, id, step, &mut next)?;
+        }
+        frontier = next;
+    }
+    Ok(frontier)
 }
 
 /// The document's value: queries see the root value, not the synthetic root.
@@ -81,215 +52,419 @@ fn document_value(doc: &Doc) -> NodeId {
     }
 }
 
-fn apply(doc: &Doc, id: NodeId, step: &Step, out: &mut Vec<NodeId>) {
+fn apply(doc: &Doc, id: NodeId, step: &Step, out: &mut Vec<NodeId>) -> Result<(), QueryError> {
     match step {
         Step::Identity => out.push(id),
-        Step::Field(name) => {
+        Step::Field(name) => field(doc, id, name, out),
+        Step::Each | Step::Wildcard => out.extend(each(doc, id)),
+        Step::Index(position) => index(doc, id, *position, out),
+        Step::Attr(name) => attr(doc, id, name, out),
+        Step::Recurse => recurse(doc, id, out),
+        Step::RecurseField(name) => {
+            let mut descendants = Vec::new();
+            recurse(doc, id, &mut descendants);
+            for descendant in descendants {
+                field(doc, descendant, name, out);
+            }
+        }
+        Step::Predicate(condition) => {
+            if predicate(doc, id, condition)? {
+                out.push(id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `.name` / `."name"` / `["name"]`.
+fn field(doc: &Doc, id: NodeId, name: &str, out: &mut Vec<NodeId>) {
+    match doc.node(id) {
+        Some(Node::Map { .. }) => {
             for (key, value) in pairs(doc, id) {
-                if text(doc, key).as_deref() == Some(name.as_str()) {
+                if text(doc, key).as_deref() == Some(name) {
                     out.push(value);
                 }
             }
         }
-        Step::Each => out.extend(each(doc, id)),
-        Step::Index(index) => {
-            let Some(Node::Seq { children }) = doc.node(id) else {
-                return;
-            };
-            let len = i64::try_from(children.len()).unwrap_or(i64::MAX);
-            let target = if *index < 0 { len + index } else { *index };
-            if target >= 0
-                && target < len
-                && let Some(&child) = children.get(target as usize)
-            {
-                out.push(child);
+        Some(Node::Elem {
+            attrs, children, ..
+        }) => {
+            let mut found = false;
+            for &attribute in attrs {
+                if let Some(Node::Pair { key, value }) = doc.node(attribute)
+                    && text(doc, *key).as_deref() == Some(name)
+                {
+                    out.push(*value);
+                    found = true;
+                }
+            }
+            if !found {
+                for &child in children {
+                    if tag_name(doc, child).as_deref() == Some(name) {
+                        out.push(child);
+                    }
+                }
             }
         }
+        _ => {}
     }
 }
 
-struct ExprParser<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
+/// `[i]` over the same logical child list `[]` walks.
+fn index(doc: &Doc, id: NodeId, position: i64, out: &mut Vec<NodeId>) {
+    let children = each(doc, id);
+    let len = i64::try_from(children.len()).unwrap_or(i64::MAX);
+    let target = if position < 0 {
+        len + position
+    } else {
+        position
+    };
+    if target >= 0
+        && let Some(&child) = children.get(target as usize)
+    {
+        out.push(child);
+    }
 }
 
-impl ExprParser<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn peek_char(&self) -> Option<char> {
-        self.src[self.pos..].chars().next()
-    }
-
-    fn skip_ws(&mut self) {
-        while self.peek().is_some_and(|byte| byte.is_ascii_whitespace()) {
-            self.pos += 1;
-        }
-    }
-
-    fn err_here(&self, msg: &str) -> QueryError {
-        QueryError::new(format!("{msg} (at byte {})", self.pos))
-    }
-
-    fn err_at(&self, offset: usize, msg: &str) -> QueryError {
-        QueryError::new(format!("{msg} (at byte {offset})"))
-    }
-
-    fn parse_program(&mut self) -> Result<Program, QueryError> {
-        let mut stages = Vec::new();
-        loop {
-            let stage = self.parse_stage()?;
-            if stage.is_empty() {
-                let msg = if stages.is_empty() {
-                    "empty query expression"
-                } else {
-                    "empty pipeline stage"
-                };
-                return Err(self.err_here(msg));
-            }
-            stages.push(stage);
-            self.skip_ws();
-            if self.peek() == Some(b'|') {
-                self.pos += 1;
-                continue;
-            }
-            break;
-        }
-        self.skip_ws();
-        if let Some(c) = self.peek_char() {
-            return Err(self.err_here(&format!("unexpected character {c:?}")));
-        }
-        Ok(Program { stages })
-    }
-
-    fn parse_stage(&mut self) -> Result<Vec<Step>, QueryError> {
-        let mut steps = Vec::new();
-        loop {
-            self.skip_ws();
-            match self.peek() {
-                Some(b'.') => {
-                    self.pos += 1;
-                    steps.push(match self.ident() {
-                        Some(name) => Step::Field(name),
-                        None => Step::Identity,
-                    });
+/// `@name`: the key or attribute-name node, never the value.
+fn attr(doc: &Doc, id: NodeId, name: &str, out: &mut Vec<NodeId>) {
+    match doc.node(id) {
+        Some(Node::Elem { attrs, .. }) => {
+            for &attribute in attrs {
+                if let Some(Node::Pair { key, .. }) = doc.node(attribute)
+                    && text(doc, *key).as_deref() == Some(name)
+                {
+                    out.push(*key);
                 }
-                Some(b'[') => steps.push(self.parse_bracket()?),
-                Some(b'|') | None => break,
-                Some(_) => return Err(self.err_here("expected '.' or '['")),
             }
         }
-        Ok(steps)
-    }
-
-    fn ident(&mut self) -> Option<String> {
-        let start = self.pos;
-        match self.peek() {
-            Some(byte) if byte.is_ascii_alphabetic() || byte == b'_' => self.pos += 1,
-            _ => return None,
-        }
-        while self
-            .peek()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        {
-            self.pos += 1;
-        }
-        Some(self.src[start..self.pos].to_string())
-    }
-
-    fn parse_bracket(&mut self) -> Result<Step, QueryError> {
-        let open = self.pos;
-        self.pos += 1; // '['
-        self.skip_ws();
-        match self.peek() {
-            Some(b']') => {
-                self.pos += 1;
-                Ok(Step::Each)
+        Some(Node::Map { .. }) => {
+            for (key, _) in pairs(doc, id) {
+                if text(doc, key).as_deref() == Some(name) {
+                    out.push(key);
+                }
             }
-            Some(b'-' | b'0'..=b'9') => {
-                let start = self.pos;
-                if self.peek() == Some(b'-') {
-                    self.pos += 1;
-                }
-                let digits = self.pos;
-                while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
-                    self.pos += 1;
-                }
-                if self.pos == digits {
-                    return Err(self.err_at(start, "index needs a number"));
-                }
-                let index = self
-                    .src
-                    .get(start..self.pos)
-                    .and_then(|text| text.parse::<i64>().ok())
-                    .ok_or_else(|| self.err_at(start, "index is out of range"))?;
-                self.skip_ws();
-                if self.peek() != Some(b']') {
-                    return Err(self.err_here("expected ']'"));
-                }
-                self.pos += 1;
-                Ok(Step::Index(index))
-            }
-            _ => Err(self.err_at(open, "expected ']' or an index")),
         }
+        _ => {}
+    }
+}
+
+/// `..`: the node and every descendant, pre-order. Each node is pushed once,
+/// so the walk is linear in the subtree and always terminates on a tree.
+fn recurse(doc: &Doc, id: NodeId, out: &mut Vec<NodeId>) {
+    out.push(id);
+    match doc.node(id) {
+        Some(Node::Map { .. }) => {
+            for (_, value) in pairs(doc, id) {
+                recurse(doc, value, out);
+            }
+        }
+        Some(Node::Root { children } | Node::Seq { children } | Node::Elem { children, .. }) => {
+            for &child in children {
+                recurse(doc, child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `[ path op lit ]`: keep the node when any scalar `path` yields satisfies
+/// the comparison.
+fn predicate(doc: &Doc, id: NodeId, condition: &Condition) -> Result<bool, QueryError> {
+    for candidate in eval_steps(doc, vec![id], &condition.path)? {
+        if compare(doc, candidate, condition)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A node value as a comparison sees it.
+enum Operand<'a> {
+    Num(f64),
+    Text(Cow<'a, str>),
+    Bool(bool),
+    Null,
+}
+
+fn operand<'a>(doc: &'a Doc, id: NodeId) -> Option<Operand<'a>> {
+    match doc.node(id)? {
+        Node::Scalar { kind, span } => Some(match kind {
+            ScalarKind::Int | ScalarKind::Float => match doc.slice(*span).parse::<f64>() {
+                Ok(value) => Operand::Num(value),
+                Err(_) => Operand::Text(Cow::Borrowed(doc.slice(*span))),
+            },
+            ScalarKind::Str => Operand::Text(doc.leaf_text(id).unwrap_or_default()),
+            ScalarKind::Bool => Operand::Bool(doc.slice(*span) == "true"),
+            ScalarKind::Null => Operand::Null,
+            ScalarKind::Raw => Operand::Text(Cow::Borrowed(doc.slice(*span))),
+        }),
+        Node::Raw { span, .. } => Some(Operand::Text(Cow::Borrowed(doc.slice(*span)))),
+        _ => None,
+    }
+}
+
+fn compare(doc: &Doc, id: NodeId, condition: &Condition) -> Result<bool, QueryError> {
+    let Some(left) = operand(doc, id) else {
+        return Ok(false);
+    };
+    if condition.op.is_ordered() && matches!(left, Operand::Bool(_) | Operand::Null) {
+        return Err(QueryError::at_col(
+            condition.col,
+            "booleans and null compare only with == and !=",
+        ));
+    }
+    Ok(match (left, &condition.lit) {
+        (Operand::Num(left), Lit::Num(right)) => ordered(condition.op, left, *right),
+        (Operand::Text(left), Lit::Str(right)) => {
+            ordered(condition.op, left.as_ref(), right.as_str())
+        }
+        (Operand::Text(left), Lit::Num(right)) => match left.parse::<f64>() {
+            Ok(left) => ordered(condition.op, left, *right),
+            Err(_) => false,
+        },
+        (Operand::Bool(left), Lit::Bool(right)) => matches!(
+            (condition.op, left == *right),
+            (Op::Eq, true) | (Op::Ne, false)
+        ),
+        (Operand::Null, Lit::Null) => condition.op == Op::Eq,
+        _ => false,
+    })
+}
+
+fn ordered<T: PartialOrd>(op: Op, left: T, right: T) -> bool {
+    match op {
+        Op::Eq => left == right,
+        Op::Ne => left != right,
+        Op::Lt => left < right,
+        Op::Le => left <= right,
+        Op::Gt => left > right,
+        Op::Ge => left >= right,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::doc::{Node, ScalarKind, Span};
+    use crate::core::sink::PlainSink;
     use crate::formats::{Format, ParseOpts, json::Json};
+    use crate::query::{parse, print};
 
-    fn stages(expr: &str) -> Vec<Vec<Step>> {
-        parse(expr).expect("valid expression").stages
+    fn json_doc(json: &str) -> Doc {
+        Json.parse(json, &ParseOpts::default())
+            .expect("fixture parses")
+    }
+
+    fn ids(doc: &Doc, expr: &str) -> Vec<NodeId> {
+        eval(doc, &parse(expr).expect("expression parses")).expect("evaluation succeeds")
+    }
+
+    fn texts(doc: &Doc, ids: &[NodeId]) -> Vec<String> {
+        ids.iter()
+            .map(|&id| doc.leaf_text(id).unwrap_or_default().into_owned())
+            .collect()
+    }
+
+    fn rendered(doc: &Doc, ids: &[NodeId]) -> Vec<String> {
+        ids.iter()
+            .map(|&id| {
+                let mut sink = PlainSink::new();
+                print::write_result(doc, id, false, &mut sink).expect("prints");
+                sink.into_string()
+            })
+            .collect()
+    }
+
+    fn texts_of(doc: &Doc, expr: &str) -> Vec<String> {
+        texts(doc, &ids(doc, expr))
     }
 
     #[test]
-    fn parses_the_m1_grammar() {
-        use Step::{Each, Field, Identity, Index};
+    fn field_reads_map_pairs_and_keeps_duplicates() {
+        let doc = json_doc(r#"{"a":1,"a":2,"b":{"c":3}}"#);
+        assert_eq!(texts_of(&doc, ".a"), ["1", "2"]);
+        assert_eq!(texts_of(&doc, r#"["a"]"#), ["1", "2"]);
+        assert_eq!(texts_of(&doc, r#"."a""#), ["1", "2"]);
+        assert_eq!(texts_of(&doc, ".b.c"), ["3"]);
+        assert!(texts_of(&doc, ".missing").is_empty());
+    }
+
+    #[test]
+    fn quoted_keys_may_hold_any_text() {
+        let doc = json_doc(r#"{"a b":{"c.d":7}}"#);
+        assert_eq!(texts_of(&doc, r#".["a b"]["c.d"]"#), ["7"]);
+        assert_eq!(texts_of(&doc, r#"."a b"."c.d""#), ["7"]);
+    }
+
+    #[test]
+    fn each_and_wildcard_share_the_child_list() {
+        let map = json_doc(r#"{"a":1,"b":2}"#);
+        assert_eq!(texts_of(&map, "[]"), ["1", "2"]);
+        assert_eq!(texts_of(&map, ".*"), ["1", "2"]);
+        let seq = json_doc("[10,20]");
+        assert_eq!(texts_of(&seq, "[]"), ["10", "20"]);
+        assert_eq!(texts_of(&seq, ".*"), ["10", "20"]);
+        assert!(texts_of(&json_doc("42"), "[]").is_empty());
+    }
+
+    #[test]
+    fn indexes_count_from_both_ends_and_stop_at_the_edges() {
+        let doc = json_doc("[10,20,30]");
+        assert_eq!(texts_of(&doc, ".[1]"), ["20"]);
+        assert_eq!(texts_of(&doc, ".[-1]"), ["30"]);
+        assert_eq!(texts_of(&doc, ".[-3]"), ["10"]);
+        assert!(texts_of(&doc, ".[3]").is_empty());
+        assert!(texts_of(&doc, ".[99]").is_empty());
+        assert!(texts_of(&doc, ".[-4]").is_empty());
+        let map = json_doc(r#"{"a":1,"b":2}"#);
+        assert_eq!(texts_of(&map, ".[-1]"), ["2"]);
+    }
+
+    #[test]
+    fn attribute_step_yields_names_not_values() {
+        let mut doc = Doc::new("test");
+        doc.src.push_str("x a=\"1\" b c");
+        let scalar = |doc: &mut Doc, start: usize, end: usize| {
+            doc.push(Node::Scalar {
+                kind: ScalarKind::Str,
+                span: Span::new(start, end),
+            })
+        };
+        let name = scalar(&mut doc, 0, 1);
+        let attr_key = scalar(&mut doc, 2, 3);
+        let attr_value = scalar(&mut doc, 4, 7);
+        let attribute = doc.push(Node::Pair {
+            key: attr_key,
+            value: attr_value,
+        });
+        let child_name = scalar(&mut doc, 8, 9);
+        let child = doc.push(Node::Elem {
+            name: child_name,
+            attrs: Vec::new(),
+            children: Vec::new(),
+            self_closing: true,
+        });
+        let element = doc.push(Node::Elem {
+            name,
+            attrs: vec![attribute],
+            children: vec![child],
+            self_closing: false,
+        });
+        doc.push_child(doc.root, element);
+
+        // The attribute wins over the child element with the same tag name.
+        assert_eq!(texts_of(&doc, ".a"), ["1"]);
+        assert_eq!(texts_of(&doc, ".b"), [""]);
+        assert!(texts_of(&doc, ".c").is_empty());
+        assert_eq!(texts_of(&doc, "@a"), ["a"]);
+        assert!(texts_of(&doc, "@b").is_empty());
         assert_eq!(
-            stages(".a[0][-1][] | .b"),
-            vec![
-                vec![Field("a".into()), Index(0), Index(-1), Each],
-                vec![Field("b".into())],
+            rendered(&doc, &ids(&doc, ".")),
+            [r#"{"tag":"x","attrs":{"a":"1"},"children":[{"tag":"b","attrs":{},"children":[]}]}"#]
+        );
+
+        let map = json_doc(r#"{"k":1}"#);
+        assert_eq!(texts_of(&map, "@k"), ["k"]);
+        assert!(texts_of(&map, "@nope").is_empty());
+    }
+
+    #[test]
+    fn recursive_descent_is_preorder_and_linear() {
+        let doc = json_doc(r#"{"a":{"b":1},"c":[2,3]}"#);
+        assert_eq!(
+            rendered(&doc, &ids(&doc, "..")),
+            [
+                r#"{"a":{"b":1},"c":[2,3]}"#,
+                r#"{"b":1}"#,
+                "1",
+                "[2,3]",
+                "2",
+                "3",
             ]
         );
-        assert_eq!(stages("."), vec![vec![Identity]]);
-        assert_eq!(stages("[]"), vec![vec![Each]]);
+        let nested = json_doc(r#"{"name":"top","inner":{"name":"deep","more":{"name":"last"}}}"#);
+        assert_eq!(texts_of(&nested, "..name"), ["top", "deep", "last"]);
+        assert_eq!(texts_of(&nested, "..more.name"), ["last"]);
+        // Nested descent revisits nodes but still terminates.
+        assert_eq!(ids(&nested, ".. | ..").len(), 15);
+    }
+
+    #[test]
+    fn predicates_keep_matching_nodes() {
+        let users = json_doc(
+            r#"{"users":[{"name":"ana","age":31},{"name":"bo","age":24},{"name":"cy","age":30}]}"#,
+        );
         assert_eq!(
-            stages(".a | ."),
-            vec![vec![Field("a".into())], vec![Identity]]
+            texts(&users, &ids(&users, ".users[] [.age >= 30] | .name")),
+            ["ana", "cy"]
+        );
+        assert_eq!(
+            texts(&users, &ids(&users, ".users[] | [.name == \"bo\"] | .age")),
+            ["24"]
+        );
+        assert!(
+            ids(&users, ".users[] [.age > 99]").is_empty(),
+            "no user is older than 99"
         );
     }
 
     #[test]
-    fn rejects_broken_expressions() {
-        for expr in ["", "a", ".a |", "|", ".a[", ".a[]]", ".a[1", ".a[x]"] {
-            assert!(parse(expr).is_err(), "{expr:?} should not parse");
+    fn a_predicate_on_a_scalar_compares_the_scalar_itself() {
+        let doc = json_doc("[1,2,3]");
+        assert_eq!(texts_of(&doc, ".[] [. >= 2]"), ["2", "3"]);
+        assert_eq!(texts_of(&doc, ".[] [. != 2]"), ["1", "3"]);
+        let map = json_doc(r#"{"age":30}"#);
+        assert_eq!(ids(&map, ".[.age == 30]").len(), 1);
+    }
+
+    #[test]
+    fn every_operator_compares_by_type_not_by_text() {
+        let doc = json_doc(r#"{"i":2,"f":2.5,"s":"b","b":true,"z":null}"#);
+        for expr in [
+            ".[.i == 2]",
+            ".[.i == 2.0]",
+            ".[.i != 3]",
+            ".[.i < 2.5]",
+            ".[.i <= 2]",
+            ".[.f > 2]",
+            ".[.f >= 2.5]",
+            ".[.s == \"b\"]",
+            ".[.s < \"c\"]",
+            ".[.b == true]",
+            ".[.b != false]",
+            ".[.z == null]",
+        ] {
+            assert_eq!(ids(&doc, expr).len(), 1, "{expr} should keep the node");
+        }
+        for expr in [
+            ".[.i > 2]",
+            ".[.i < 2]",
+            ".[.s != \"b\"]",
+            ".[.s > \"c\"]",
+            ".[.b == false]",
+            ".[.z == 0]",
+            ".[.i > \"x\"]",
+        ] {
+            assert!(ids(&doc, expr).is_empty(), "{expr} should drop the node");
         }
     }
 
     #[test]
-    fn evaluates_fields_each_index_and_pipes() {
-        let doc = Json
-            .parse(
-                r#"{"a":[10,{"b":1},30],"c":{"d":"x"}}"#,
-                &ParseOpts::default(),
-            )
-            .expect("parse");
+    fn ordered_comparisons_on_booleans_and_null_are_errors() {
+        let doc = json_doc(r#"{"b":true,"z":null}"#);
+        for expr in [".[.b > 1]", ".[.b < 1]", ".[.z >= 0]", ".[.z <= 0]"] {
+            let err = eval(&doc, &parse(expr).expect("parses")).expect_err(expr);
+            assert!(err.col.is_some(), "{expr} lacks a column: {err}");
+        }
+    }
 
-        let ids = eval(&doc, &parse(".a[]").expect("expr"));
-        let printed: Vec<String> = ids
-            .iter()
-            .map(|&id| format!("{:?}", Json.tok(&doc, id)))
-            .collect();
-        assert_eq!(printed.len(), 3);
-
-        assert_eq!(eval(&doc, &parse(".a[-1]").expect("expr")).len(), 1);
-        assert_eq!(eval(&doc, &parse(".a[0] | .").expect("expr")).len(), 1);
-        assert!(eval(&doc, &parse(".missing").expect("expr")).is_empty());
-        assert_eq!(eval(&doc, &parse(".c.d").expect("expr")).len(), 1);
+    #[test]
+    fn missing_children_are_empty_frontiers_not_null() {
+        let doc = json_doc(r#"{"a":{"b":1}}"#);
+        assert!(ids(&doc, ".x").is_empty());
+        assert!(ids(&doc, ".a.x").is_empty());
+        assert!(ids(&doc, ".b[0]").is_empty());
+        assert!(ids(&doc, ".a | .b | .c").is_empty());
     }
 }

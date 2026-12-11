@@ -1,8 +1,9 @@
-//! End-to-end tests for `dq query`: the M1 expression subset, printing and
+//! End-to-end tests for `dq query`: the v1 expression language, printing and
 //! the exit-code contract.
 
+use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 fn run_with_stdin(args: &[&str], stdin: &str) -> Output {
@@ -41,6 +42,18 @@ fn golden(name: &str) -> String {
         .join("tests/golden/json")
         .join(name);
     path.to_str().expect("UTF-8 path").to_string()
+}
+
+fn query_golden_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/query")
+}
+
+fn query_fixture() -> String {
+    query_golden_dir()
+        .join("users.json")
+        .to_str()
+        .expect("UTF-8 path")
+        .to_string()
 }
 
 #[test]
@@ -172,4 +185,73 @@ fn unparseable_document_exits_two() {
 fn each_on_a_scalar_yields_nothing() {
     let output = run_with_stdin(&["query", "[]"], "42");
     assert_eq!(code(&output), 3);
+}
+
+#[test]
+fn golden_query_expressions() {
+    let dir = query_golden_dir();
+    let fixture = query_fixture();
+    let mut cases: Vec<PathBuf> = fs::read_dir(&dir)
+        .expect("read query golden directory")
+        .map(|entry| entry.expect("directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "expr"))
+        .collect();
+    cases.sort();
+    assert!(!cases.is_empty(), "no query goldens");
+
+    for path in cases {
+        let name = path
+            .file_name()
+            .expect("file name")
+            .to_string_lossy()
+            .into_owned();
+        let expr = fs::read_to_string(&path).expect("expression fixture");
+        let output = run(&["query", expr.trim_end(), &fixture]);
+        assert_eq!(code(&output), 0, "{name}: {}", stderr(&output));
+        let expected = fs::read_to_string(path.with_extension("out")).expect("golden output");
+        assert_eq!(stdout(&output), expected, "golden output for {name}");
+    }
+}
+
+#[test]
+fn predicates_recursion_and_wildcards_over_users_and_roles() {
+    let fixture = query_fixture();
+
+    let names = run(&["query", "-r", ".users[] | [.age >= 30] | .name", &fixture]);
+    assert_eq!(code(&names), 0, "{}", stderr(&names));
+    assert_eq!(stdout(&names), "ana\ncy\ndee\n");
+
+    let recursive = run(&["query", "-r", "..name", &fixture]);
+    assert_eq!(stdout(&recursive), "dq\nana\nbo\ncy\ndee\n");
+
+    let wildcard = run(&["query", "-r", ".users[1].*", &fixture]);
+    assert_eq!(stdout(&wildcard), "bo\n24\n[\"dev\"]\nfalse\n");
+
+    let roles = run(&["query", ".users[0].roles", &fixture]);
+    assert_eq!(stdout(&roles), "[\"admin\",\"dev\"]\n");
+}
+
+#[test]
+fn a_predicate_without_matches_exits_three() {
+    let output = run_with_stdin(
+        &["query", ".users[] [.age > 99]"],
+        r#"{"users":[{"age":1}]}"#,
+    );
+    assert_eq!(code(&output), 3);
+    assert!(stdout(&output).is_empty());
+    assert!(stderr(&output).is_empty());
+}
+
+#[test]
+fn query_errors_exit_one_and_name_a_column() {
+    for expression in [".[", ".[.age > true]", ".[.age = 30]", ".[.age == ]"] {
+        let output = run_with_stdin(&["query", expression], r#"{"age":30}"#);
+        assert_eq!(code(&output), 1, "expression {expression:?}");
+        assert!(stdout(&output).is_empty(), "expression {expression:?}");
+        assert!(
+            stderr(&output).contains("column"),
+            "expression {expression:?}: {}",
+            stderr(&output)
+        );
+    }
 }

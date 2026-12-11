@@ -7,7 +7,7 @@ use crate::core::doc::Doc;
 use crate::core::sink::{AnsiSink, PlainSink, Sink};
 use crate::core::traverse;
 use crate::formats::{self, Format, ParseOpts};
-use crate::query::{eval, print};
+use crate::query::{self, print};
 use crate::render::{RenderOpts, Style, theme};
 
 pub const EXIT_OK: i32 = 0;
@@ -17,7 +17,7 @@ pub const EXIT_EMPTY: i32 = 3;
 pub const EXIT_IO: i32 = 4;
 
 const USAGE: &str = "\
-dq - jq for many formats (M2: JSON with colour)
+dq - jq for many formats (M3: the v1 query language)
 
 usage:
   dq fmt     [--from F] [--color WHEN] [--minify | --indent N] [FILE... | -]
@@ -29,6 +29,10 @@ usage:
 WHEN is auto (default), always or never. FILE '-' or no FILE reads standard
 input. The format comes from --from, else the file extension, else from the
 input itself.
+
+EXPR is a jq-like path: .name, .\"key\", [\"key\"], [], [i], .*, .., ..name,
+@attr and [path op lit], with stages joined by '|'. Comparisons are
+== != < <= > >=; booleans and null only compare with == and !=.
 
 exit codes: 0 ok, 1 usage, 2 parse error, 3 empty query result, 4 I/O error";
 
@@ -374,7 +378,7 @@ fn cmd_query(args: &[String]) -> i32 {
     let Some(expr) = expr else {
         return usage_error("query needs an expression");
     };
-    let program = match eval::parse(&expr) {
+    let program = match query::parse(&expr) {
         Ok(program) => program,
         Err(err) => return usage_error(&err.to_string()),
     };
@@ -392,7 +396,13 @@ fn cmd_query(args: &[String]) -> i32 {
             Ok(loaded) => loaded,
             Err(code) => return code,
         };
-        for id in eval::eval(&doc, &program) {
+        for id in match query::eval(&doc, &program) {
+            Ok(ids) => ids,
+            Err(err) => {
+                eprintln!("dq: {err}");
+                return EXIT_USAGE;
+            }
+        } {
             total += 1;
             let mut plain = PlainSink::new();
             let rendered = if color {

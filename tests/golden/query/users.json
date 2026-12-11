@@ -1,0 +1,11 @@
+{
+  "name": "dq",
+  "odd key": { "ok": true },
+  "users": [
+    { "name": "ana", "age": 31, "roles": ["admin", "dev"], "active": true },
+    { "name": "bo", "age": 24, "roles": ["dev"], "active": false },
+    { "name": "cy", "age": 42, "roles": [], "active": true },
+    { "name": "dee", "age": 30, "roles": ["ops"], "active": true }
+  ],
+  "meta": { "version": 1.5, "tag": null }
+}
