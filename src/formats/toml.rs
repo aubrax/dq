@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use crate::core::doc::{Doc, Node, NodeId, ScalarKind, Span, TokKind};
+use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
 use crate::formats::{Format, ParseOpts, Sniff};
@@ -216,7 +216,7 @@ impl Builder {
         self.doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: key.span,
-            decoded: Some(key.text.clone().into_boxed_str()),
+            lit: Lit::Str(key.text.clone().into_boxed_str()),
         })
     }
 
@@ -1011,7 +1011,7 @@ fn parse_value(
             Ok(builder.doc.push(Node::Scalar {
                 kind: ScalarKind::Str,
                 span,
-                decoded: Some(text.into_boxed_str()),
+                lit: Lit::Str(text.into_boxed_str()),
             }))
         }
         Some(b'\'') => {
@@ -1023,7 +1023,7 @@ fn parse_value(
             Ok(builder.doc.push(Node::Scalar {
                 kind: ScalarKind::Str,
                 span,
-                decoded: Some(text.into_boxed_str()),
+                lit: Lit::Str(text.into_boxed_str()),
             }))
         }
         Some(b'[') => parse_array(parser, builder, depth),
@@ -1040,7 +1040,7 @@ fn parse_bare(parser: &mut Parser<'_>, builder: &mut Builder) -> Result<NodeId, 
         "true" | "false" => Ok(builder.doc.push(Node::Scalar {
             kind: ScalarKind::Bool,
             span,
-            decoded: None,
+            lit: Lit::Bool(text == "true"),
         })),
         "null" => Err(parser.err_at(span.start as usize, "null is not a TOML value")),
         _ => {
@@ -1054,11 +1054,15 @@ fn parse_bare(parser: &mut Parser<'_>, builder: &mut Builder) -> Result<NodeId, 
                 }))
             } else {
                 match number_kind(text) {
-                    Ok(kind) => Ok(builder.doc.push(Node::Scalar {
-                        kind,
-                        span,
-                        decoded: None,
-                    })),
+                    Ok(kind) => {
+                        let lit = match kind {
+                            ScalarKind::Int => {
+                                int_lit(text).map_or_else(|| Lit::Float(float_lit(text)), Lit::Int)
+                            }
+                            _ => Lit::Float(float_lit(text)),
+                        };
+                        Ok(builder.doc.push(Node::Scalar { kind, span, lit }))
+                    }
                     Err(msg) => Err(parser.err_at(span.start as usize, msg)),
                 }
             }
@@ -1348,6 +1352,47 @@ fn number_kind(text: &str) -> Result<ScalarKind, String> {
     } else {
         ScalarKind::Int
     })
+}
+
+/// Resolve a TOML integer (decimal, `0x`, `0o`, `0b`, underscores) to `i64`.
+fn int_lit(text: &str) -> Option<i64> {
+    let (negative, body) = split_sign(text);
+    let (radix, digits) = if let Some(rest) = body.strip_prefix("0x") {
+        (16, rest)
+    } else if let Some(rest) = body.strip_prefix("0o") {
+        (8, rest)
+    } else if let Some(rest) = body.strip_prefix("0b") {
+        (2, rest)
+    } else {
+        (10, body)
+    };
+    let cleaned: String = digits.chars().filter(|&ch| ch != '_').collect();
+    let value = i64::from_str_radix(&cleaned, radix).ok()?;
+    Some(if negative { -value } else { value })
+}
+
+/// Resolve a TOML float, including `inf`/`nan` and underscores.
+fn float_lit(text: &str) -> f64 {
+    let (negative, body) = split_sign(text);
+    if body.eq_ignore_ascii_case("inf") {
+        return if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    if body.eq_ignore_ascii_case("nan") {
+        return f64::NAN;
+    }
+    let cleaned: String = text.chars().filter(|&ch| ch != '_').collect();
+    cleaned.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+fn split_sign(text: &str) -> (bool, &str) {
+    match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    }
 }
 
 fn digits_ok(digits: &str, base: u32) -> bool {
@@ -2075,12 +2120,12 @@ name = "beta"
         let key = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: Span::EMPTY,
-            decoded: Some("k".into()),
+            lit: Lit::Str("k".into()),
         });
         let null = doc.push(Node::Scalar {
             kind: ScalarKind::Null,
             span: Span::EMPTY,
-            decoded: None,
+            lit: Lit::Null,
         });
         let pair = doc.push(Node::Pair { key, value: null });
         doc.push_child(root, pair);
@@ -2097,12 +2142,12 @@ name = "beta"
         let key = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: Span::EMPTY,
-            decoded: Some("k".into()),
+            lit: Lit::Str("k".into()),
         });
         let name = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: Span::EMPTY,
-            decoded: Some("x".into()),
+            lit: Lit::Str("x".into()),
         });
         let elem = doc.push(Node::Elem {
             name,

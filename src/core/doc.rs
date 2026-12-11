@@ -64,6 +64,22 @@ pub enum ScalarKind {
     Raw,
 }
 
+/// A parser-resolved scalar value: the canonical value of a leaf, independent
+/// of how the format spelled it. Comparisons and projection read this, so YAML
+/// `True`, `0x1f`, TOML `1_000` and JSON `1e3` all behave by value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lit {
+    /// Decoded string text (JSON escapes and XML/HTML entities already undone).
+    Str(Box<str>),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Null,
+    /// A token the format did not interpret (a TOML date-time, say). It is
+    /// compared and printed by its source spelling.
+    Raw(Box<str>),
+}
+
 /// Token classes a format can report for colouring and diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokKind {
@@ -124,7 +140,7 @@ impl TokKind {
 }
 
 /// One node of the document tree.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Node {
     Root {
         children: Vec<NodeId>,
@@ -147,11 +163,10 @@ pub enum Node {
     },
     Scalar {
         kind: ScalarKind,
+        /// Source range, kept only for highlighting and diagnostics.
         span: Span,
-        /// Parser-produced text, when the source span needs decoding (JSON
-        /// escapes, XML/HTML entities). `None` means the span is already the
-        /// text the tree owes query and render.
-        decoded: Option<Box<str>>,
+        /// The parser-resolved value; consumers read this instead of `span`.
+        lit: Lit,
     },
     Comment {
         span: Span,
@@ -242,12 +257,12 @@ impl Doc {
         }
     }
 
-    /// Text of a leaf: parser-decoded text when the node carries it, else the
-    /// source slice. Containers have no text.
+    /// Text of a leaf: the parser-resolved text when the scalar carries one
+    /// (`Str` or `Raw`), else the source slice. Containers have no text.
     pub fn leaf_text(&self, id: NodeId) -> Option<Cow<'_, str>> {
         match self.node(id)? {
             Node::Scalar {
-                decoded: Some(text),
+                lit: Lit::Str(text) | Lit::Raw(text),
                 ..
             } => Some(Cow::Borrowed(text)),
             Node::Scalar { span, .. } | Node::Comment { span } | Node::Raw { span, .. } => {

@@ -243,6 +243,21 @@ fn a_predicate_without_matches_exits_three() {
 }
 
 #[test]
+fn json_comparisons_use_the_number_value_not_its_spelling() {
+    let data = r#"{"big":1e3,"neg":-0}"#;
+
+    for expr in [".[.big == 1000]", ".[.neg == 0]", ".[.big > 999.5]"] {
+        let output = run_with_stdin(&["query", "--from", "json", expr], data);
+        assert_eq!(code(&output), 0, "{expr}: {}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{data}\n"), "{expr}");
+    }
+
+    let below = run_with_stdin(&["query", "--from", "json", ".[.neg < 0]"], data);
+    assert_eq!(code(&below), 3, "negative zero is zero");
+    assert!(stdout(&below).is_empty());
+}
+
+#[test]
 fn query_errors_exit_one_and_name_a_column() {
     for expression in [".[", ".[.age > true]", ".[.age = 30]", ".[.age == ]"] {
         let output = run_with_stdin(&["query", expression], r#"{"age":30}"#);

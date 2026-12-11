@@ -21,7 +21,7 @@
 //! named entities, mismatched or unclosed tags, duplicate attributes, `<` in
 //! an attribute value, and non-whitespace text outside the root element.
 
-use crate::core::doc::{Doc, Node, NodeId, ScalarKind, Span, TokKind};
+use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
 use crate::formats::{Format, ParseOpts, Sniff};
@@ -356,7 +356,7 @@ fn parse_element(
     let name = doc.push(Node::Scalar {
         kind: ScalarKind::Str,
         span: name_span,
-        decoded: None,
+        lit: Lit::Str(name_text.into()),
     });
 
     let mut attrs = Vec::new();
@@ -415,12 +415,12 @@ fn parse_element(
         let key = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: key_span,
-            decoded: None,
+            lit: Lit::Str(key_text.into()),
         });
         let value = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: Span::new(value_start, value_end),
-            decoded: Some(decoded.into_boxed_str()),
+            lit: Lit::Str(decoded.into_boxed_str()),
         });
         attrs.push(doc.push(Node::Pair { key, value }));
     }
@@ -474,7 +474,7 @@ fn parse_element(
                 children.push(doc.push(Node::Scalar {
                     kind: ScalarKind::Str,
                     span: Span::new(text_start, parser.pos),
-                    decoded: Some(decoded.into_boxed_str()),
+                    lit: Lit::Str(decoded.into_boxed_str()),
                 }));
             }
         }

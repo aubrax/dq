@@ -162,6 +162,39 @@ fn query_projects_elements_attributes_and_names() {
     }
 }
 
+#[test]
+fn text_comparisons_read_the_decoded_string() {
+    let cases = [
+        (
+            "xml",
+            "<r><item>alpha</item><item>beta</item></r>",
+            r#".item[] [. == "alpha"]"#,
+            r#".item[] [. < "beta"]"#,
+            "alpha",
+        ),
+        (
+            "html",
+            "<div><p>alpha</p><p>beta</p></div>",
+            r#".p[] [. == "beta"]"#,
+            r#".p[] [. < "beta"]"#,
+            "beta",
+        ),
+    ];
+    for (format, source, equal, less, expected) in cases {
+        let matched = run_with_stdin(&["query", "--from", format, equal], source.as_bytes());
+        assert_eq!(code(&matched), 0, "{format} {equal}: {}", stderr(&matched));
+        assert_eq!(
+            stdout(&matched),
+            format!("\"{expected}\"\n"),
+            "{format} {equal}"
+        );
+
+        let raw = run_with_stdin(&["query", "--from", format, "-r", less], source.as_bytes());
+        assert_eq!(code(&raw), 0, "{format} {less}: {}", stderr(&raw));
+        assert_eq!(stdout(&raw), "alpha\n", "{format} {less}");
+    }
+}
+
 /// The entity spellings both formats must decode in the tree and re-encode
 /// exactly once on output. `&#65;`/`&#x42;` decode to `A`/`B`, so a correct
 /// document renders `&amp;&lt;AB`.

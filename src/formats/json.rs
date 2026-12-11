@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use crate::core::doc::{Doc, Node, NodeId, ScalarKind, Span, TokKind};
+use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
 use crate::core::traverse::Roles;
@@ -231,33 +231,103 @@ fn write_node(
 }
 
 /// The literal a scalar projects to, without string quoting: decoded text for
-/// `Str`, canonical `true`/`false` for `Bool`, `null` for `Null`, and source
-/// text for numbers and raw leaves. Non-string kinds never fall back to an
-/// empty span, so an implicit YAML null still projects as `null`.
+/// `Str`, canonical `true`/`false` for `Bool`, `null` for `Null`, and a value
+/// derived from `lit` for numbers. A number keeps its source spelling only when
+/// that spelling is already a JSON literal of the same value (`1e3`, `-0`);
+/// otherwise it prints canonically (`0x1f` -> `31`, `1_000` -> `1000`).
 pub fn scalar_text<'a>(doc: &'a Doc, id: NodeId) -> Result<Cow<'a, str>, RenderError> {
-    let Some(Node::Scalar { kind, span, .. }) = doc.node(id) else {
+    let Some(Node::Scalar { span, lit, .. }) = doc.node(id) else {
         return Err(RenderError::new("expected a scalar node"));
     };
-    match kind {
-        ScalarKind::Str => Ok(doc.leaf_text(id).unwrap_or_default()),
-        ScalarKind::Bool => {
-            let text = doc.leaf_text(id).unwrap_or_default();
-            Ok(Cow::Borrowed(if text.eq_ignore_ascii_case("true") {
-                "true"
-            } else {
-                "false"
-            }))
-        }
-        ScalarKind::Null => Ok(Cow::Borrowed("null")),
-        ScalarKind::Int | ScalarKind::Float => {
+    Ok(match lit {
+        Lit::Str(text) | Lit::Raw(text) => Cow::Borrowed(text),
+        Lit::Bool(value) => Cow::Borrowed(if *value { "true" } else { "false" }),
+        Lit::Null => Cow::Borrowed("null"),
+        Lit::Int(value) => {
             let source = doc.slice(*span);
-            if source.is_empty() {
-                return Err(RenderError::new("number scalar lost its source text"));
+            if json_int(source) && source.parse::<i64>() == Ok(*value) {
+                Cow::Borrowed(source)
+            } else {
+                Cow::Owned(value.to_string())
             }
-            Ok(Cow::Borrowed(source))
         }
-        ScalarKind::Raw => Ok(Cow::Borrowed(doc.slice(*span))),
+        Lit::Float(value) => {
+            let source = doc.slice(*span);
+            if json_number(source) && source.parse::<f64>().ok() == Some(*value) {
+                Cow::Borrowed(source)
+            } else {
+                Cow::Owned(format_float(*value))
+            }
+        }
+    })
+}
+
+/// Whether `text` is a JSON integer literal (`-?(0|[1-9][0-9]*)`).
+fn json_int(text: &str) -> bool {
+    let body = text.strip_prefix('-').unwrap_or(text);
+    match body.as_bytes().first() {
+        Some(b'0') => body.len() == 1,
+        Some(b'1'..=b'9') => body.bytes().all(|byte| byte.is_ascii_digit()),
+        _ => false,
     }
+}
+
+/// Whether `text` is a JSON number literal (RFC 8259 grammar).
+fn json_number(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = usize::from(bytes.first() == Some(&b'-'));
+    match bytes.get(index) {
+        Some(b'0') => index += 1,
+        Some(b'1'..=b'9') => {
+            index += 1;
+            while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                index += 1;
+            }
+        }
+        _ => return false,
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        if !bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        if !bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+    }
+    index == bytes.len()
+}
+
+/// A canonical `Float` spelling that parses back to the same value. A whole
+/// value keeps a `.0` so it still reads as a float; `inf`/`NaN` use the spellings
+/// Rust's float parser accepts.
+fn format_float(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
+    if value == f64::INFINITY {
+        return "inf".to_string();
+    }
+    if value == f64::NEG_INFINITY {
+        return "-inf".to_string();
+    }
+    let mut text = value.to_string();
+    if !text.contains(['.', 'e', 'E']) {
+        text.push_str(".0");
+    }
+    text
 }
 
 fn scalar_token(kind: ScalarKind) -> TokKind {
@@ -302,7 +372,7 @@ fn parse_value(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<Nod
             Ok(doc.push(Node::Scalar {
                 kind: ScalarKind::Str,
                 span,
-                decoded: Some(decoded.into_boxed_str()),
+                lit: Lit::Str(decoded.into_boxed_str()),
             }))
         }
         Some(b'-' | b'0'..=b'9') => parse_number(lexer, doc),
@@ -311,7 +381,7 @@ fn parse_value(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<Nod
             Ok(doc.push(Node::Scalar {
                 kind: ScalarKind::Bool,
                 span,
-                decoded: None,
+                lit: Lit::Bool(true),
             }))
         }
         Some(b'f') => {
@@ -319,7 +389,7 @@ fn parse_value(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<Nod
             Ok(doc.push(Node::Scalar {
                 kind: ScalarKind::Bool,
                 span,
-                decoded: None,
+                lit: Lit::Bool(false),
             }))
         }
         Some(b'n') => {
@@ -327,7 +397,7 @@ fn parse_value(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<Nod
             Ok(doc.push(Node::Scalar {
                 kind: ScalarKind::Null,
                 span,
-                decoded: None,
+                lit: Lit::Null,
             }))
         }
         _ => {
@@ -347,11 +417,14 @@ fn parse_number(lexer: &mut Lexer<'_>, doc: &mut Doc) -> Result<NodeId, ParseErr
     } else {
         ScalarKind::Int
     };
-    Ok(doc.push(Node::Scalar {
-        kind,
-        span,
-        decoded: None,
-    }))
+    let lit = match kind {
+        ScalarKind::Int => text.parse::<i64>().map_or_else(
+            |_| Lit::Float(text.parse::<f64>().unwrap_or(f64::NAN)),
+            Lit::Int,
+        ),
+        _ => Lit::Float(text.parse::<f64>().unwrap_or(f64::NAN)),
+    };
+    Ok(doc.push(Node::Scalar { kind, span, lit }))
 }
 
 fn parse_object(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<NodeId, ParseError> {
@@ -373,7 +446,7 @@ fn parse_object(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<No
         let key = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: key,
-            decoded: Some(decoded.into_boxed_str()),
+            lit: Lit::Str(decoded.into_boxed_str()),
         });
         lexer.skip_ws();
         if !lexer.eat(b':') {
@@ -823,26 +896,20 @@ mod tests {
     }
 
     #[test]
-    fn scalar_kinds_project_canonically_without_an_empty_span() {
+    fn scalar_kinds_project_from_lit_without_a_source_span() {
         let mut doc = Doc::new("json");
         doc.src = "True 42".to_string();
-        let scalar = |doc: &mut Doc, kind, start, end, decoded| {
+        let scalar = |doc: &mut Doc, kind, start, end, lit| {
             doc.push(Node::Scalar {
                 kind,
                 span: Span::new(start, end),
-                decoded,
+                lit,
             })
         };
-        let null = scalar(&mut doc, ScalarKind::Null, 0, 0, None);
-        let boolean = scalar(&mut doc, ScalarKind::Bool, 0, 4, None);
-        let number = scalar(&mut doc, ScalarKind::Int, 5, 7, None);
-        let string = scalar(
-            &mut doc,
-            ScalarKind::Str,
-            0,
-            0,
-            Some("a string".to_string().into()),
-        );
+        let null = scalar(&mut doc, ScalarKind::Null, 0, 0, Lit::Null);
+        let boolean = scalar(&mut doc, ScalarKind::Bool, 0, 4, Lit::Bool(true));
+        let number = scalar(&mut doc, ScalarKind::Int, 5, 7, Lit::Int(42));
+        let string = scalar(&mut doc, ScalarKind::Str, 0, 0, Lit::Str("a string".into()));
 
         let project = |id| {
             let mut sink = PlainSink::new();
@@ -862,9 +929,10 @@ mod tests {
         assert_eq!(project(number), "42");
         assert_eq!(project(string), "\"a string\"");
 
-        let empty_number = scalar(&mut doc, ScalarKind::Float, 0, 0, None);
+        // A canonical value prints even when its source span is empty.
+        let empty_number = scalar(&mut doc, ScalarKind::Float, 0, 0, Lit::Float(0.0));
         let mut sink = PlainSink::new();
-        let err = render_node(
+        render_node(
             &doc,
             empty_number,
             &RenderOpts {
@@ -872,7 +940,7 @@ mod tests {
             },
             &mut sink,
         )
-        .expect_err("an empty number span must not project as nothing");
-        assert!(err.msg.contains("number scalar"), "{err}");
+        .expect("lit projects without a span");
+        assert_eq!(sink.into_string(), "0.0");
     }
 }

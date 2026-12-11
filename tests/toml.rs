@@ -133,6 +133,34 @@ fn queries_tables_dotted_keys_and_datetimes() {
 }
 
 #[test]
+fn comparisons_and_projection_use_the_resolved_value() {
+    let data = "a = 1_000\nb = 0x1f\nc = inf\n";
+
+    for (expression, expected) in [
+        (".a [. == 1000]", "1000\n"),
+        (".b [. == 31]", "31\n"),
+        (".c [. > 0]", "inf\n"),
+    ] {
+        let output = run_with_stdin(&["query", "--from", "toml", expression], data.as_bytes());
+        assert_eq!(code(&output), 0, "{expression}: {}", stderr(&output));
+        assert_eq!(stdout(&output), expected, "{expression}");
+    }
+
+    for (expression, expected) in [(".a", "1000\n"), (".b", "31\n")] {
+        let plain = run_with_stdin(&["query", "--from", "toml", expression], data.as_bytes());
+        assert_eq!(code(&plain), 0, "{expression}: {}", stderr(&plain));
+        assert_eq!(stdout(&plain), expected, "{expression}");
+
+        let raw = run_with_stdin(
+            &["query", "--from", "toml", "-r", expression],
+            data.as_bytes(),
+        );
+        assert_eq!(code(&raw), 0, "-r {expression}: {}", stderr(&raw));
+        assert_eq!(stdout(&raw), expected, "-r {expression}");
+    }
+}
+
+#[test]
 fn raw_prints_decoded_strings() {
     let output = run(&["query", "-r", ".escaped", &sample()]);
     assert_eq!(code(&output), 0, "{}", stderr(&output));

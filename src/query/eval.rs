@@ -13,7 +13,7 @@
 
 use std::borrow::Cow;
 
-use crate::core::doc::{Doc, Node, NodeId, ScalarKind};
+use crate::core::doc::{Doc, Lit as NodeLit, Node, NodeId};
 use crate::core::traverse::{each, pairs, tag_name, text};
 
 use super::{Condition, Lit, Op, Program, QueryError, Step};
@@ -214,9 +214,11 @@ fn predicate(doc: &Doc, id: NodeId, condition: &Condition) -> Result<bool, Query
     Ok(false)
 }
 
-/// A node value as a comparison sees it.
+/// A node value as a comparison sees it, read from the parser's canonical
+/// [`NodeLit`], never from the source spelling.
 enum Operand<'a> {
-    Num(f64),
+    Int(i64),
+    Float(f64),
     Text(Cow<'a, str>),
     Bool(bool),
     Null,
@@ -224,15 +226,12 @@ enum Operand<'a> {
 
 fn operand<'a>(doc: &'a Doc, id: NodeId) -> Option<Operand<'a>> {
     match doc.node(id)? {
-        Node::Scalar { kind, span, .. } => Some(match kind {
-            ScalarKind::Int | ScalarKind::Float => match doc.slice(*span).parse::<f64>() {
-                Ok(value) => Operand::Num(value),
-                Err(_) => Operand::Text(Cow::Borrowed(doc.slice(*span))),
-            },
-            ScalarKind::Str => Operand::Text(doc.leaf_text(id).unwrap_or_default()),
-            ScalarKind::Bool => Operand::Bool(doc.slice(*span) == "true"),
-            ScalarKind::Null => Operand::Null,
-            ScalarKind::Raw => Operand::Text(Cow::Borrowed(doc.slice(*span))),
+        Node::Scalar { lit, .. } => Some(match lit {
+            NodeLit::Str(text) | NodeLit::Raw(text) => Operand::Text(Cow::Borrowed(text)),
+            NodeLit::Int(value) => Operand::Int(*value),
+            NodeLit::Float(value) => Operand::Float(*value),
+            NodeLit::Bool(value) => Operand::Bool(*value),
+            NodeLit::Null => Operand::Null,
         }),
         Node::Raw { span, .. } => Some(Operand::Text(Cow::Borrowed(doc.slice(*span)))),
         _ => None,
@@ -250,14 +249,11 @@ fn compare(doc: &Doc, id: NodeId, condition: &Condition) -> Result<bool, QueryEr
         ));
     }
     Ok(match (left, &condition.lit) {
-        (Operand::Num(left), Lit::Num(right)) => ordered(condition.op, left, *right),
+        (Operand::Int(left), Lit::Num(right)) => ordered(condition.op, left as f64, *right),
+        (Operand::Float(left), Lit::Num(right)) => ordered(condition.op, left, *right),
         (Operand::Text(left), Lit::Str(right)) => {
             ordered(condition.op, left.as_ref(), right.as_str())
         }
-        (Operand::Text(left), Lit::Num(right)) => match left.parse::<f64>() {
-            Ok(left) => ordered(condition.op, left, *right),
-            Err(_) => false,
-        },
         (Operand::Bool(left), Lit::Bool(right)) => matches!(
             (condition.op, left == *right),
             (Op::Eq, true) | (Op::Ne, false)
@@ -361,10 +357,11 @@ mod tests {
         let mut doc = Doc::new("test");
         doc.src.push_str("x a=\"1\" b c");
         let scalar = |doc: &mut Doc, start: usize, end: usize| {
+            let text = doc.src[start..end].to_string();
             doc.push(Node::Scalar {
                 kind: ScalarKind::Str,
                 span: Span::new(start, end),
-                decoded: None,
+                lit: NodeLit::Str(text.into_boxed_str()),
             })
         };
         let name = scalar(&mut doc, 0, 1);

@@ -7,7 +7,8 @@
 //! `Map`s of `Pair`s, sequences are `Seq`s. Plain scalars are typed with the
 //! YAML 1.2 core schema (`Bool`, `Null`, `Int`, `Float`, otherwise `Str`);
 //! quoted and block scalars are always `Str`, with their decoded text stored
-//! in `Scalar::decoded`. Keys are `Str` scalars in `Pair` position, so the
+//! in the scalar's [`crate::core::doc::Lit`]. Keys are `Str` scalars in `Pair`
+//! position, so the
 //! shared roles walk paints them as `Key`. `#` comments are `Comment` nodes
 //! where they stand in a block container.
 //!
@@ -28,7 +29,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use crate::core::doc::{Doc, Node, NodeId, ScalarKind, Span, TokKind};
+use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
 use crate::formats::{Format, ParseOpts, Sniff};
@@ -245,7 +246,7 @@ impl<'a> Parser<'a> {
         self.doc.push(Node::Scalar {
             kind: ScalarKind::Null,
             span: Span::new(offset, offset),
-            decoded: None,
+            lit: Lit::Null,
         })
     }
 
@@ -552,7 +553,7 @@ impl<'a> Parser<'a> {
         let key_node = self.doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: key.span,
-            decoded: key.decoded.map(Into::into),
+            lit: Lit::Str(key.text.clone().into_boxed_str()),
         });
         let mut position = key.colon + 1;
         while position < line.end && matches!(self.src.as_bytes()[position], b' ' | b'\t') {
@@ -612,7 +613,6 @@ impl<'a> Parser<'a> {
             return Ok(Key {
                 text: text.clone(),
                 span: Span::new(start, end),
-                decoded: Some(text),
                 colon: position,
             });
         }
@@ -655,7 +655,6 @@ impl<'a> Parser<'a> {
         Ok(Key {
             text: text.clone(),
             span: Span::new(start, end),
-            decoded: Some(text),
             colon,
         })
     }
@@ -697,7 +696,7 @@ impl<'a> Parser<'a> {
                 let node = self.doc.push(Node::Scalar {
                     kind: ScalarKind::Str,
                     span: Span::new(position, end),
-                    decoded: Some(text.into()),
+                    lit: Lit::Str(text.into_boxed_str()),
                 });
                 self.index += 1;
                 Ok(node)
@@ -719,7 +718,7 @@ impl<'a> Parser<'a> {
                 let node = self.doc.push(Node::Scalar {
                     kind,
                     span: Span::new(position, end),
-                    decoded: None,
+                    lit: plain_lit(text),
                 });
                 self.index += 1;
                 Ok(node)
@@ -834,7 +833,7 @@ impl<'a> Parser<'a> {
         Ok(self.doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: Span::new(indicator, last_end.max(indicator + 1)),
-            decoded: Some(text.into()),
+            lit: Lit::Str(text.into_boxed_str()),
         }))
     }
 }
@@ -849,7 +848,6 @@ enum Chomp {
 struct Key {
     text: String,
     span: Span,
-    decoded: Option<String>,
     colon: usize,
 }
 
@@ -1174,6 +1172,69 @@ fn number_kind(text: &str) -> Option<ScalarKind> {
     }
 }
 
+/// Resolve a plain scalar to its canonical value, matching [`resolve_plain`].
+fn plain_lit(text: &str) -> Lit {
+    match resolve_plain(text) {
+        ScalarKind::Str => Lit::Str(text.into()),
+        ScalarKind::Null => Lit::Null,
+        ScalarKind::Bool => Lit::Bool(text.eq_ignore_ascii_case("true")),
+        ScalarKind::Int => int_lit(text).map_or_else(|| Lit::Float(float_lit(text)), Lit::Int),
+        ScalarKind::Float => Lit::Float(float_lit(text)),
+        ScalarKind::Raw => Lit::Raw(text.into()),
+    }
+}
+
+fn split_sign(text: &str) -> (bool, &str) {
+    match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    }
+}
+
+/// Resolve a YAML core-schema integer (`0x`, `0o`, `0b`, underscores) to `i64`.
+fn int_lit(text: &str) -> Option<i64> {
+    let (negative, body) = split_sign(text);
+    let (radix, digits) = if let Some(rest) = body.strip_prefix("0x") {
+        (16, rest)
+    } else if let Some(rest) = body.strip_prefix("0o") {
+        (8, rest)
+    } else if let Some(rest) = body.strip_prefix("0b") {
+        (2, rest)
+    } else {
+        (10, body)
+    };
+    let cleaned: String = digits.chars().filter(|&ch| ch != '_').collect();
+    let value = i64::from_str_radix(&cleaned, radix).ok()?;
+    Some(if negative { -value } else { value })
+}
+
+/// Resolve a YAML float, including `.inf`/`.nan` and underscores.
+fn float_lit(text: &str) -> f64 {
+    let (negative, body) = split_sign(text);
+    if body.eq_ignore_ascii_case(".inf") || body.eq_ignore_ascii_case("inf") {
+        return if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    if body.eq_ignore_ascii_case(".nan") || body.eq_ignore_ascii_case("nan") {
+        return f64::NAN;
+    }
+    let mut cleaned: String = text.chars().filter(|&ch| ch != '_').collect();
+    if cleaned.starts_with('.') {
+        cleaned.insert(0, '0');
+    } else if let Some(stripped) = cleaned.strip_prefix("-.") {
+        cleaned = format!("-0.{stripped}");
+    } else if let Some(stripped) = cleaned.strip_prefix("+.") {
+        cleaned = format!("+0.{stripped}");
+    }
+    if cleaned.ends_with('.') {
+        cleaned.push('0');
+    }
+    cleaned.parse::<f64>().unwrap_or(f64::NAN)
+}
+
 fn digits_ok(digits: &str, base: u32) -> bool {
     let mut seen = false;
     for ch in digits.chars() {
@@ -1226,7 +1287,7 @@ fn parse_flow(
             Ok(doc.push(Node::Scalar {
                 kind: ScalarKind::Str,
                 span: Span::new(start, end),
-                decoded: Some(text.into()),
+                lit: Lit::Str(text.into_boxed_str()),
             }))
         }
         b'&' => Err(ParseError::new(
@@ -1263,7 +1324,7 @@ fn parse_flow(
             Ok(doc.push(Node::Scalar {
                 kind: resolve_plain(text),
                 span: Span::new(start, end),
-                decoded: None,
+                lit: plain_lit(text),
             }))
         }
     }
@@ -1305,7 +1366,7 @@ fn parse_flow_map(
             let node = doc.push(Node::Scalar {
                 kind: ScalarKind::Str,
                 span: Span::new(key_start, end),
-                decoded: Some(text.clone().into()),
+                lit: Lit::Str(text.clone().into_boxed_str()),
             });
             (node, text)
         } else {
@@ -1329,7 +1390,7 @@ fn parse_flow_map(
             let node = doc.push(Node::Scalar {
                 kind: ScalarKind::Str,
                 span: Span::new(start, end),
-                decoded: Some(text.to_string().into()),
+                lit: Lit::Str(text.into()),
             });
             (node, text.to_string())
         };
@@ -1355,7 +1416,7 @@ fn parse_flow_map(
             doc.push(Node::Scalar {
                 kind: ScalarKind::Null,
                 span: Span::new(at, at),
-                decoded: None,
+                lit: Lit::Null,
             })
         } else {
             parse_flow(doc, src, position, depth + 1)?
@@ -2063,12 +2124,12 @@ mod tests {
         let key = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: Span::EMPTY,
-            decoded: Some("a".to_string().into()),
+            lit: Lit::Str("a".into()),
         });
         let value = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: Span::EMPTY,
-            decoded: Some(text.to_string().into()),
+            lit: Lit::Str(text.into()),
         });
         let pair = doc.push(Node::Pair { key, value });
         doc.push_child(root, pair);
@@ -2320,7 +2381,7 @@ strip: |-
         let name = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: Span::EMPTY,
-            decoded: Some("x".to_string().into()),
+            lit: Lit::Str("x".into()),
         });
         let elem = doc.push(Node::Elem {
             name,

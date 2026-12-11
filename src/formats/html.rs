@@ -24,7 +24,7 @@
 //! Truly unbalanced markup (an unterminated start tag or quoted value) is the
 //! only fatal condition; stray close tags are ignored.
 
-use crate::core::doc::{Doc, Node, NodeId, ScalarKind, Span, TokKind};
+use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
 use crate::formats::{Format, ParseOpts, Sniff};
@@ -342,7 +342,7 @@ fn parse_text(parser: &mut Parser<'_>, doc: &mut Doc, stack: &[(NodeId, String)]
         let node = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: Span::new(start, parser.pos),
-            decoded: Some(decode_entities(raw).into_boxed_str()),
+            lit: Lit::Str(decode_entities(raw).into_boxed_str()),
         });
         append(doc, stack, node);
     }
@@ -416,7 +416,7 @@ fn parse_start_tag(
     let name = doc.push(Node::Scalar {
         kind: ScalarKind::Str,
         span: name_span,
-        decoded: None,
+        lit: Lit::Str(name_text.into()),
     });
 
     let mut attrs = Vec::new();
@@ -476,15 +476,16 @@ fn parse_start_tag(
         }
         let decoded =
             decode_entities(&parser.src[value_span.start as usize..value_span.end as usize]);
+        let key_text = &parser.src[key_span.start as usize..key_span.end as usize];
         let key = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: key_span,
-            decoded: None,
+            lit: Lit::Str(key_text.into()),
         });
         let value = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: value_span,
-            decoded: Some(decoded.into_boxed_str()),
+            lit: Lit::Str(decoded.into_boxed_str()),
         });
         attrs.push(doc.push(Node::Pair { key, value }));
     }

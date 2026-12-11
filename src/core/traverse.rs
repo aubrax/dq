@@ -156,13 +156,13 @@ pub fn leaves(doc: &Doc, id: NodeId, out: &mut Vec<NodeId>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::doc::{Doc, Node, ScalarKind, Span};
+    use crate::core::doc::{Doc, Lit, Node, ScalarKind, Span};
 
     fn scalar(doc: &mut Doc, text: &str, start: usize) -> NodeId {
         doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: Span::new(start, start + text.len()),
-            decoded: None,
+            lit: Lit::Str(text.into()),
         })
     }
 

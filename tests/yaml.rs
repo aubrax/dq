@@ -175,6 +175,37 @@ fn implicit_and_explicit_nulls_project_as_null() {
 }
 
 #[test]
+fn comparisons_and_projection_use_the_resolved_value() {
+    let data = "a: True\nb: TRUE\nc: 0x1f\nd: .inf\ne: ~\nt: 1_000\n";
+
+    for (expression, expected) in [
+        (".a [. == true]", "true\n"),
+        (".b [. == true]", "true\n"),
+        (".c [. == 31]", "31\n"),
+        (".d [. > 0]", "inf\n"),
+        (".e [. == null]", "null\n"),
+    ] {
+        let output = run_with_stdin(&["query", "--from", "yaml", expression], data.as_bytes());
+        assert_eq!(code(&output), 0, "{expression}: {}", stderr(&output));
+        assert_eq!(stdout(&output), expected, "{expression}");
+    }
+
+    // Projection reads the resolved value, with and without `-r`.
+    for (expression, expected) in [(".a", "true\n"), (".c", "31\n"), (".t", "1000\n")] {
+        let plain = run_with_stdin(&["query", "--from", "yaml", expression], data.as_bytes());
+        assert_eq!(code(&plain), 0, "{expression}: {}", stderr(&plain));
+        assert_eq!(stdout(&plain), expected, "{expression}");
+
+        let raw = run_with_stdin(
+            &["query", "--from", "yaml", "-r", expression],
+            data.as_bytes(),
+        );
+        assert_eq!(code(&raw), 0, "-r {expression}: {}", stderr(&raw));
+        assert_eq!(stdout(&raw), expected, "-r {expression}");
+    }
+}
+
+#[test]
 fn pretty_output_is_a_fixed_point() {
     let input = arg(&golden("pretty/sample.yaml"));
     let output = run(&["fmt", &input]);
