@@ -148,6 +148,33 @@ fn queries_mappings_sequences_and_raw_block_scalars() {
 }
 
 #[test]
+fn implicit_and_explicit_nulls_project_as_null() {
+    let input = sample();
+    for expression in [".empty", ".missing"] {
+        let plain = run(&["query", expression, &input]);
+        assert_eq!(code(&plain), 0, "{}", stderr(&plain));
+        assert_eq!(stdout(&plain), "null\n", "{expression}");
+
+        let raw = run(&["query", "-r", expression, &input]);
+        assert_eq!(code(&raw), 0, "{}", stderr(&raw));
+        assert_eq!(stdout(&raw), "null\n", "raw {expression}");
+    }
+
+    let formatted = run(&["fmt", &input]);
+    assert_eq!(code(&formatted), 0, "{}", stderr(&formatted));
+    assert!(
+        stdout(&formatted).contains("empty: null\n"),
+        "{}",
+        stdout(&formatted)
+    );
+    assert!(
+        stdout(&formatted).contains("missing: null\n"),
+        "{}",
+        stdout(&formatted)
+    );
+}
+
+#[test]
 fn pretty_output_is_a_fixed_point() {
     let input = arg(&golden("pretty/sample.yaml"));
     let output = run(&["fmt", &input]);

@@ -5,6 +5,8 @@
 //! trailing garbage) and records a span for every leaf. Duplicate object keys
 //! and document order are preserved.
 
+use std::borrow::Cow;
+
 use crate::core::doc::{Doc, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
@@ -136,18 +138,16 @@ fn write_node(
             writer.tok(TokKind::Punct, "}");
             Ok(())
         }
-        Node::Scalar {
-            kind: ScalarKind::Str,
-            ..
-        } => {
-            writer.tok(
-                TokKind::Str,
-                &render::quote_str(&doc.leaf_text(id).unwrap_or_default()),
-            );
-            Ok(())
-        }
-        Node::Scalar { kind, span, .. } => {
-            writer.tok(scalar_token(*kind), doc.slice(*span));
+        Node::Scalar { kind, .. } => {
+            let text = scalar_text(doc, id)?;
+            // A string is quoted; every other kind is already a JSON literal,
+            // and must not depend on a source span (an implicit YAML null has
+            // none).
+            if *kind == ScalarKind::Str {
+                writer.tok(TokKind::Str, &render::quote_str(&text));
+            } else {
+                writer.tok(scalar_token(*kind), &text);
+            }
             Ok(())
         }
         Node::Raw { kind, span } => {
@@ -227,6 +227,36 @@ fn write_node(
             writer.tok(TokKind::Punct, "}");
             Ok(())
         }
+    }
+}
+
+/// The literal a scalar projects to, without string quoting: decoded text for
+/// `Str`, canonical `true`/`false` for `Bool`, `null` for `Null`, and source
+/// text for numbers and raw leaves. Non-string kinds never fall back to an
+/// empty span, so an implicit YAML null still projects as `null`.
+pub fn scalar_text<'a>(doc: &'a Doc, id: NodeId) -> Result<Cow<'a, str>, RenderError> {
+    let Some(Node::Scalar { kind, span, .. }) = doc.node(id) else {
+        return Err(RenderError::new("expected a scalar node"));
+    };
+    match kind {
+        ScalarKind::Str => Ok(doc.leaf_text(id).unwrap_or_default()),
+        ScalarKind::Bool => {
+            let text = doc.leaf_text(id).unwrap_or_default();
+            Ok(Cow::Borrowed(if text.eq_ignore_ascii_case("true") {
+                "true"
+            } else {
+                "false"
+            }))
+        }
+        ScalarKind::Null => Ok(Cow::Borrowed("null")),
+        ScalarKind::Int | ScalarKind::Float => {
+            let source = doc.slice(*span);
+            if source.is_empty() {
+                return Err(RenderError::new("number scalar lost its source text"));
+            }
+            Ok(Cow::Borrowed(source))
+        }
+        ScalarKind::Raw => Ok(Cow::Borrowed(doc.slice(*span))),
     }
 }
 
@@ -790,5 +820,59 @@ mod tests {
             .parse(" \n\t", &ParseOpts::default())
             .expect_err("empty document");
         assert_eq!(err.msg, "empty document");
+    }
+
+    #[test]
+    fn scalar_kinds_project_canonically_without_an_empty_span() {
+        let mut doc = Doc::new("json");
+        doc.src = "True 42".to_string();
+        let scalar = |doc: &mut Doc, kind, start, end, decoded| {
+            doc.push(Node::Scalar {
+                kind,
+                span: Span::new(start, end),
+                decoded,
+            })
+        };
+        let null = scalar(&mut doc, ScalarKind::Null, 0, 0, None);
+        let boolean = scalar(&mut doc, ScalarKind::Bool, 0, 4, None);
+        let number = scalar(&mut doc, ScalarKind::Int, 5, 7, None);
+        let string = scalar(
+            &mut doc,
+            ScalarKind::Str,
+            0,
+            0,
+            Some("a string".to_string().into()),
+        );
+
+        let project = |id| {
+            let mut sink = PlainSink::new();
+            render_node(
+                &doc,
+                id,
+                &RenderOpts {
+                    style: Style::Minify,
+                },
+                &mut sink,
+            )
+            .expect("project scalar");
+            sink.into_string()
+        };
+        assert_eq!(project(null), "null");
+        assert_eq!(project(boolean), "true");
+        assert_eq!(project(number), "42");
+        assert_eq!(project(string), "\"a string\"");
+
+        let empty_number = scalar(&mut doc, ScalarKind::Float, 0, 0, None);
+        let mut sink = PlainSink::new();
+        let err = render_node(
+            &doc,
+            empty_number,
+            &RenderOpts {
+                style: Style::Minify,
+            },
+            &mut sink,
+        )
+        .expect_err("an empty number span must not project as nothing");
+        assert!(err.msg.contains("number scalar"), "{err}");
     }
 }

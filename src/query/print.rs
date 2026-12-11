@@ -32,7 +32,9 @@ pub fn write_result(
     sink: &mut dyn Sink,
 ) -> Result<(), RenderError> {
     if raw && let Some(Node::Scalar { .. }) = doc.node(id) {
-        sink.text(&doc.leaf_text(id).unwrap_or_default());
+        // The same literal projection as JSON, minus the quotes: this keeps an
+        // implicit null (empty source span) printing as `null`.
+        sink.text(&json::scalar_text(doc, id)?);
         return Ok(());
     }
     json::render_node(doc, id, &MINIFIED, sink)
