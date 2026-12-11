@@ -5,7 +5,10 @@
 //! text through [`Span`]s into [`Doc::src`].
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::fmt;
+
+use super::traverse::Roles;
 
 /// Index into [`Doc::arena`].
 pub type NodeId = u32;
@@ -162,6 +165,8 @@ pub struct Doc {
     pub root: NodeId,
     pub fmt: &'static str,
     pub arena: Vec<Node>,
+    /// Structural roles, derived by one walk on first use.
+    roles: OnceCell<Roles>,
 }
 
 impl Doc {
@@ -174,6 +179,7 @@ impl Doc {
             arena: vec![Node::Root {
                 children: Vec::new(),
             }],
+            roles: OnceCell::new(),
         }
     }
 
@@ -189,6 +195,14 @@ impl Doc {
 
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
         self.arena.get_mut(id as usize)
+    }
+
+    /// Structural roles of the tree, computed by a single walk and then cached;
+    /// the tree must not change afterwards. A pair key, element name, attribute
+    /// or comment keeps its role even when only part of the document is
+    /// rendered.
+    pub fn roles(&self) -> &Roles {
+        self.roles.get_or_init(|| Roles::of(self))
     }
 
     /// Source text behind a span; empty when the span is out of bounds.

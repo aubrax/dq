@@ -8,6 +8,7 @@
 use crate::core::doc::{Doc, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
+use crate::core::traverse::Roles;
 use crate::formats::{Format, ParseOpts, Sniff};
 use crate::render::{self, RenderOpts, Writer};
 
@@ -56,18 +57,25 @@ fn sniff_json(head: &[u8]) -> Sniff {
 }
 
 /// Render one node of a JSON document. `Format::render` renders the root;
-/// queries print individual nodes with the same writer.
+/// queries print individual nodes with the same writer. Roles are derived from
+/// the whole tree, so a key keeps its `Key` colour even when printed alone.
 pub fn render_node(
     doc: &Doc,
     id: NodeId,
     opts: &RenderOpts,
     sink: &mut dyn Sink,
 ) -> Result<(), RenderError> {
+    let roles = doc.roles();
     let mut writer = Writer::new(sink, opts);
-    write_node(doc, id, &mut writer)
+    write_node(doc, id, roles, &mut writer)
 }
 
-fn write_node(doc: &Doc, id: NodeId, writer: &mut Writer<'_>) -> Result<(), RenderError> {
+fn write_node(
+    doc: &Doc,
+    id: NodeId,
+    roles: &Roles,
+    writer: &mut Writer<'_>,
+) -> Result<(), RenderError> {
     let node = doc
         .node(id)
         .ok_or_else(|| RenderError::new("node is outside the document"))?;
@@ -78,7 +86,7 @@ fn write_node(doc: &Doc, id: NodeId, writer: &mut Writer<'_>) -> Result<(), Rend
                 if index > 0 {
                     writer.nl();
                 }
-                write_node(doc, child, writer)?;
+                write_node(doc, child, roles, writer)?;
             }
             Ok(())
         }
@@ -90,7 +98,7 @@ fn write_node(doc: &Doc, id: NodeId, writer: &mut Writer<'_>) -> Result<(), Rend
                     writer.tok(TokKind::Punct, ",");
                 }
                 writer.nl();
-                write_node(doc, child, writer)?;
+                write_node(doc, child, roles, writer)?;
             }
             writer.leave();
             if !children.is_empty() {
@@ -114,12 +122,12 @@ fn write_node(doc: &Doc, id: NodeId, writer: &mut Writer<'_>) -> Result<(), Rend
                 }
                 writer.nl();
                 writer.tok(
-                    TokKind::Key,
+                    roles.kind(*key).unwrap_or(TokKind::Str),
                     &render::quote_str(&doc.leaf_text(*key).unwrap_or_default()),
                 );
                 writer.tok(TokKind::Punct, ":");
                 writer.space();
-                write_node(doc, *value, writer)?;
+                write_node(doc, *value, roles, writer)?;
             }
             writer.leave();
             if !first {

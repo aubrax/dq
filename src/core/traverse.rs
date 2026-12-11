@@ -1,8 +1,9 @@
 //! Typed, format-neutral walks over the document tree.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
-use super::doc::{Doc, Node, NodeId};
+use super::doc::{Doc, Node, NodeId, TokKind};
 
 /// Children of a container, in document order.
 pub fn children(doc: &Doc, id: NodeId) -> &[NodeId] {
@@ -28,6 +29,68 @@ pub fn pairs(doc: &Doc, map: NodeId) -> impl Iterator<Item = (NodeId, NodeId)> +
             Some(Node::Pair { key, value }) => Some((*key, *value)),
             _ => None,
         })
+}
+
+/// Structural roles derived from the tree alone, independent of format: a
+/// pair's key is a [`TokKind::Key`], an element's name a [`TokKind::Tag`], an
+/// attribute pair and its key a [`TokKind::Attr`], and comments a
+/// [`TokKind::Comment`]. Nodes without an entry are values and keep their
+/// format's own classification.
+#[derive(Debug, Default)]
+pub struct Roles {
+    kinds: HashMap<NodeId, TokKind>,
+}
+
+impl Roles {
+    /// Walk `doc` once and record every node that plays a role.
+    pub fn of(doc: &Doc) -> Self {
+        let mut roles = Self::default();
+        roles.visit(doc, doc.root);
+        roles
+    }
+
+    /// The structural token class of `id`, or `None` for a value.
+    pub fn kind(&self, id: NodeId) -> Option<TokKind> {
+        self.kinds.get(&id).copied()
+    }
+
+    fn visit(&mut self, doc: &Doc, id: NodeId) {
+        match doc.node(id) {
+            Some(Node::Root { children } | Node::Map { children } | Node::Seq { children }) => {
+                for &child in children {
+                    self.visit(doc, child);
+                }
+            }
+            Some(Node::Pair { key, value }) => {
+                self.kinds.insert(*key, TokKind::Key);
+                self.visit(doc, *key);
+                self.visit(doc, *value);
+            }
+            Some(Node::Elem {
+                name,
+                attrs,
+                children,
+                ..
+            }) => {
+                self.kinds.insert(*name, TokKind::Tag);
+                for &attr in attrs {
+                    self.kinds.insert(attr, TokKind::Attr);
+                    if let Some(Node::Pair { key, value }) = doc.node(attr) {
+                        // The attribute's name is the part a highlighter emits.
+                        self.kinds.insert(*key, TokKind::Attr);
+                        self.visit(doc, *value);
+                    }
+                }
+                for &child in children {
+                    self.visit(doc, child);
+                }
+            }
+            Some(Node::Comment { .. }) => {
+                self.kinds.insert(id, TokKind::Comment);
+            }
+            Some(Node::Scalar { .. } | Node::Raw { .. }) | None => {}
+        }
+    }
 }
 
 /// The name of an element node.
@@ -102,6 +165,12 @@ mod tests {
         })
     }
 
+    fn leaf(doc: &mut Doc, text: &str) -> NodeId {
+        let start = doc.src.len();
+        doc.src.push_str(text);
+        scalar(doc, text, start)
+    }
+
     fn sample() -> (Doc, NodeId) {
         let mut doc = Doc::new("test");
         doc.src.push_str("root a=\"1\" body");
@@ -150,5 +219,70 @@ mod tests {
             .map(|(key, _)| text(&doc, key).unwrap().into_owned())
             .collect();
         assert_eq!(keys, ["k", "k"]);
+    }
+
+    #[test]
+    fn roles_mark_every_key_and_no_value() {
+        let mut doc = Doc::new("test");
+        let root_map = doc.push(Node::Map {
+            children: Vec::new(),
+        });
+        let key_a = leaf(&mut doc, "a");
+        let inner_map = doc.push(Node::Map {
+            children: Vec::new(),
+        });
+        let pair_a = doc.push(Node::Pair {
+            key: key_a,
+            value: inner_map,
+        });
+        doc.push_child(root_map, pair_a);
+
+        let key_b = leaf(&mut doc, "b");
+        let seq = doc.push(Node::Seq {
+            children: Vec::new(),
+        });
+        let pair_b = doc.push(Node::Pair {
+            key: key_b,
+            value: seq,
+        });
+        doc.push_child(inner_map, pair_b);
+        let element = leaf(&mut doc, "1");
+        doc.push_child(seq, element);
+        doc.push_child(doc.root, root_map);
+
+        let roles = doc.roles();
+        assert!(std::ptr::eq(roles, doc.roles()), "roles are cached");
+        assert_eq!(roles.kind(key_a), Some(TokKind::Key));
+        assert_eq!(roles.kind(key_b), Some(TokKind::Key));
+        for value in [root_map, inner_map, seq, pair_a, pair_b, element] {
+            assert_eq!(roles.kind(value), None, "node {value} is not a key");
+        }
+    }
+
+    #[test]
+    fn roles_mark_element_names_attributes_and_comments() {
+        let (mut doc, elem) = sample();
+        let (name, attr) = match doc.node(elem) {
+            Some(Node::Elem { name, attrs, .. }) => (*name, attrs[0]),
+            other => panic!("not an element: {other:?}"),
+        };
+        let attr_key = match doc.node(attr) {
+            Some(Node::Pair { key, .. }) => *key,
+            other => panic!("not an attribute pair: {other:?}"),
+        };
+        let start = doc.src.len();
+        doc.src.push_str("# note");
+        let comment = doc.push(Node::Comment {
+            span: Span::new(start, doc.src.len()),
+        });
+        doc.push_child(elem, comment);
+        // `sample` leaves the element detached; the walk starts at the root.
+        doc.push_child(doc.root, elem);
+
+        let roles = doc.roles();
+        assert_eq!(roles.kind(name), Some(TokKind::Tag));
+        assert_eq!(roles.kind(attr), Some(TokKind::Attr));
+        assert_eq!(roles.kind(attr_key), Some(TokKind::Attr));
+        assert_eq!(roles.kind(comment), Some(TokKind::Comment));
     }
 }

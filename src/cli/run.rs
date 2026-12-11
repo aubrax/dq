@@ -509,9 +509,11 @@ fn cmd_hl(args: &[String]) -> i32 {
 }
 
 /// Walk every leaf span in document order, writing gaps verbatim and tokens
-/// with the format's own classification. Bytes already emitted are skipped, so
+/// with the role the tree gives them, falling back to the format's own
+/// classification for plain values. Bytes already emitted are skipped, so
 /// overlapping spans cannot duplicate output.
 fn highlight(doc: &Doc, format: &'static dyn Format, sink: &mut dyn Sink) {
+    let roles = doc.roles();
     let mut ids = Vec::new();
     traverse::leaves(doc, doc.root, &mut ids);
     let mut cursor = 0_usize;
@@ -525,11 +527,26 @@ fn highlight(doc: &Doc, format: &'static dyn Format, sink: &mut dyn Sink) {
         if let Some(gap) = doc.src.get(cursor..start) {
             sink.text(gap);
         }
-        sink.tok(format.tok(doc, id), doc.slice(span));
+        let kind = roles.kind(id).unwrap_or_else(|| format.tok(doc, id));
+        sink.tok(kind, doc.slice(span));
         cursor = end;
     }
     if let Some(tail) = doc.src.get(cursor..) {
         sink.text(tail);
+    }
+}
+
+/// A comma-joined column with `prefix` on every entry, or `-` when the list is
+/// empty so every line keeps three fields. Extensions carry a leading dot.
+fn column(values: &[&'static str], prefix: &str) -> String {
+    if values.is_empty() {
+        "-".to_string()
+    } else {
+        values
+            .iter()
+            .map(|value| format!("{prefix}{value}"))
+            .collect::<Vec<_>>()
+            .join(",")
     }
 }
 
@@ -542,9 +559,13 @@ fn cmd_formats(args: &[String]) -> i32 {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     for format in list {
-        let aliases = format.aliases().join(",");
-        let extensions = format.extensions().join(",");
-        if let Err(err) = writeln!(out, "{} {} {}", format.name(), aliases, extensions) {
+        let line = format!(
+            "{} {} {}",
+            format.name(),
+            column(format.aliases(), ""),
+            column(format.extensions(), ".")
+        );
+        if let Err(err) = writeln!(out, "{line}") {
             eprintln!("dq: {err}");
             return EXIT_IO;
         }

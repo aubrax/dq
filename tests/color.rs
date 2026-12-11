@@ -137,15 +137,30 @@ fn hl_always_colours_without_changing_the_text() {
 }
 
 #[test]
-fn formats_lists_json() {
+fn formats_lists_json_with_placeholder_columns() {
     let output = run(&["formats"]);
     assert_eq!(code(&output), 0);
-    let output_text = stdout(&output);
-    let names: Vec<&str> = output_text
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .collect();
-    assert!(names.contains(&"json"), "formats listed {names:?}");
+    assert_eq!(stdout(&output), "json - .json\n");
+}
+
+#[test]
+fn keys_and_values_with_the_same_text_get_different_colours() {
+    // The key is bold cyan, the value green, though both render as `"a"`.
+    let key = "\x1b[1m\x1b[36m\"a\"\x1b[0m";
+    let value = "\x1b[32m\"a\"\x1b[0m";
+    let input = br#"{"a":"a"}"#;
+
+    let formatted = run_with_stdin(&["fmt", "--minify", "--color=always"], input);
+    assert_eq!(code(&formatted), 0, "{}", stderr(&formatted));
+    let formatted = stdout(&formatted);
+    assert!(formatted.contains(key), "fmt key: {formatted:?}");
+    assert!(formatted.contains(value), "fmt value: {formatted:?}");
+
+    let highlighted = run_with_stdin(&["hl", "--color=always"], input);
+    assert_eq!(code(&highlighted), 0, "{}", stderr(&highlighted));
+    let highlighted = stdout(&highlighted);
+    assert!(highlighted.contains(key), "hl key: {highlighted:?}");
+    assert!(highlighted.contains(value), "hl value: {highlighted:?}");
 }
 
 #[test]
