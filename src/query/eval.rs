@@ -403,6 +403,19 @@ mod tests {
         let doc = json_doc(r#"{"a b":{"c.d":7}}"#);
         assert_eq!(texts_of(&doc, r#".["a b"]["c.d"]"#), ["7"]);
         assert_eq!(texts_of(&doc, r#"."a b"."c.d""#), ["7"]);
+        assert_eq!(texts_of(&doc, r#"@"a b""#), ["a b"]);
+    }
+
+    #[test]
+    fn quoted_attribute_step_yields_names_with_punctuation() {
+        let xml = crate::formats::xml::Xml
+            .parse(r#"<r id="x" data-id="7"/>"#, &ParseOpts::default())
+            .expect("fixture parses");
+        assert_eq!(texts_of(&xml, "@id"), ["id"]);
+        assert_eq!(texts_of(&xml, r#"@"data-id""#), ["data-id"]);
+        let map = json_doc(r#"{"a b":1}"#);
+        assert_eq!(texts_of(&map, r#"@"a b""#), ["a b"]);
+        assert!(texts_of(&map, "@a").is_empty());
     }
 
     #[test]

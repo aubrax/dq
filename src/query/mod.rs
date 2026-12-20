@@ -7,6 +7,7 @@
 //! path := '.' seg*
 //! seg  := '.' ident | '.' '*' | '.' '"' any '"' | '[' ']' | '[' int ']'
 //!       | '[' '"' any '"' ']' | '..' ident | '..' | '@' ident
+//!       | '@' '"' any '"'
 //!       | '[' path op lit ']'
 //! op   := == | != | < | <= | > | >=
 //! lit  := '-'? digits ('.' digits)? | '"' any '"' | true | false | null
@@ -93,7 +94,7 @@ pub enum Step {
     Index(i64),
     /// `.*` - every logical child.
     Wildcard,
-    /// `@name` - the key or attribute-name node.
+    /// `@name` or `@"name"` - the key or attribute-name node.
     Attr(String),
     /// `..` - the node and all descendants, depth-first pre-order.
     Recurse,
@@ -415,7 +416,7 @@ impl Parser<'_> {
     }
 
     /// `path := '.' seg*`, plus jq's shorthand for a path that starts with a
-    /// segment (`[]`, `[0]`, `["a"]`, `@name`).
+    /// segment (`[]`, `[0]`, `["a"]`, `@name`, `@"a"`).
     fn parse_path(&mut self) -> Result<Vec<Step>, QueryError> {
         let Some(first) = self.peek() else {
             return Err(self.err_here("expected '.'"));
@@ -450,8 +451,7 @@ impl Parser<'_> {
                 }
                 Tok::At => {
                     self.pos += 1;
-                    let name = self.expect_ident("an attribute name")?;
-                    Step::Attr(name)
+                    self.parse_attr()?
                 }
                 Tok::LBracket => self.parse_bracket()?,
                 _ => break,
@@ -494,7 +494,8 @@ impl Parser<'_> {
         }
     }
 
-    fn expect_ident(&mut self, what: &str) -> Result<String, QueryError> {
+    /// The name after `@`: an identifier or a quoted string.
+    fn parse_attr(&mut self) -> Result<Step, QueryError> {
         match self.peek() {
             Some(Token {
                 kind: Tok::Ident(name),
@@ -502,13 +503,24 @@ impl Parser<'_> {
             }) => {
                 let name = name.clone();
                 self.pos += 1;
-                Ok(name)
+                Ok(Step::Attr(name))
+            }
+            Some(Token {
+                kind: Tok::Str(text),
+                ..
+            }) => {
+                let text = text.clone();
+                self.pos += 1;
+                Ok(Step::Attr(text))
             }
             Some(token) => {
                 let found = describe(&token.kind);
-                Err(self.err_at(token.pos, format!("expected {what}, found {found}")))
+                Err(self.err_at(
+                    token.pos,
+                    format!("expected an attribute name, found {found}"),
+                ))
             }
-            None => Err(self.err_here(format!("expected {what}"))),
+            None => Err(self.err_here("expected an attribute name")),
         }
     }
 
@@ -679,6 +691,10 @@ mod tests {
                     Attr("name".into()),
                 ],
             ]
+        );
+        assert_eq!(
+            stages(r#"@"data-id"@"a b""#),
+            vec![vec![Attr("data-id".into()), Attr("a b".into())]]
         );
         assert_eq!(stages(".a.*"), vec![vec![Field("a".into()), Wildcard]]);
         assert_eq!(stages("..name"), vec![vec![RecurseField("name".into())]]);

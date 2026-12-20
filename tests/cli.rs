@@ -310,3 +310,31 @@ fn no_header_is_rejected_when_neither_side_is_csv() {
         assert!(stderr(&output).contains("--no-header"), "{args:?}");
     }
 }
+
+#[test]
+fn quoted_attribute_names_in_queries() {
+    let xml = run_with_stdin(
+        &["query", "--from", "xml", r#"@"data-id""#],
+        br#"<r id="x" data-id="7"><item>v</item></r>"#,
+    );
+    assert_eq!(code(&xml), 0, "{}", stderr(&xml));
+    assert_eq!(stdout(&xml), "\"data-id\"\n");
+
+    let html = run_with_stdin(
+        &["query", "--from", "html", r#"@"data-id""#],
+        br#"<div id="x" data-id="7"><p>v</p></div>"#,
+    );
+    assert_eq!(code(&html), 0, "{}", stderr(&html));
+    assert_eq!(stdout(&html), "\"data-id\"\n");
+
+    let id = run_with_stdin(
+        &["query", "--from", "xml", "@id"],
+        br#"<r id="x"><item>v</item></r>"#,
+    );
+    assert_eq!(code(&id), 0, "{}", stderr(&id));
+    assert_eq!(stdout(&id), "\"id\"\n");
+
+    let map = run_with_stdin(&["query", "--from", "json", r#"@"a b""#], br#"{"a b":1}"#);
+    assert_eq!(code(&map), 0, "{}", stderr(&map));
+    assert_eq!(stdout(&map), "\"a b\"\n");
+}

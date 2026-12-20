@@ -26,10 +26,11 @@
 //!
 //! CSV has no pretty form, so `fmt` and `fmt --minify` produce the same bytes:
 //! one LF-terminated line per row, a comma between fields. The header row is
-//! written for a `Seq` of `Map`s. A field is quoted when it contains a comma, a
-//! quote, CR or LF, and also when it is empty, so that an empty single-column
-//! value is not mistaken for a blank line; `"` inside a quoted field is
-//! doubled. A root that is not a `Seq`, or rows that mix maps and sequences,
+//! written for a `Seq` of `Map`s. A field is quoted when it contains the
+//! configured delimiter, a quote, CR or LF, and also when it is empty, so
+//! that an empty single-column value is not mistaken for a blank line; `"`
+//! inside a quoted field is doubled. A root that is not a `Seq`, or rows that
+//! mix maps and sequences,
 //! are a clear [`RenderError`].
 
 use std::collections::HashSet;

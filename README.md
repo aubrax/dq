@@ -158,7 +158,8 @@ dq query '.item [.name == "beta"] | .name' sample.xml
 "beta"
 ```
 
-`@name` yields the key or attribute-name node, not its value:
+`@name` yields the key or attribute-name node, not its value; quote the name
+as `@"name"` when it contains spaces or punctuation:
 
 ```sh
 dq query '@id' sample.xml
@@ -268,7 +269,7 @@ reading and suppresses the header row when writing CSV.
 --root NAME names the markup wrapper for --to xml/html (default root).
 
 EXPR is a jq-like path: .name, ."key", ["key"], [], [i], .*, .., ..name,
-@attr and [path op lit], with stages joined by '|'. Comparisons are
+@attr, @"attr" and [path op lit], with stages joined by '|'. Comparisons are
 == != < <= > >=; booleans and null only compare with == and !=.
 
 exit codes: 0 ok, 1 usage, 2 parse or render error, 3 empty query result,
@@ -351,12 +352,12 @@ expr := path ('|' path)*
 path := '.' seg*
 seg  := '.' ident | '.' '*' | '.' '"' any '"' | '[' ']' | '[' int ']'
       | '[' '"' any '"' ']' | '..' ident | '..' | '@' ident
-      | '[' path op lit ']'
+      | '@' '"' any '"' | '[' path op lit ']'
 op   := == | != | < | <= | > | >=
 lit  := '-'? digits ('.' digits)? | '"' any '"' | true | false | null
 ```
 
-Whitespace between tokens is insignificant. A path may omit its leading dot when it starts with a bracket or `@` (`[]`, `[0]`, `["key"]`, `@name`). Stages are joined by `|` and applied left to right; within a stage, steps are applied left to right to every node in the current frontier. A missing child or a step applied to a scalar yields no node, never an error.
+Whitespace between tokens is insignificant. A path may omit its leading dot when it starts with a bracket or `@` (`[]`, `[0]`, `["key"]`, `@name`, `@"name"`). Stages are joined by `|` and applied left to right; within a stage, steps are applied left to right to every node in the current frontier. A missing child or a step applied to a scalar yields no node, never an error.
 
 ### Forms
 
@@ -371,7 +372,7 @@ Whitespace between tokens is insignificant. A path may omit its leading dot when
 | `.*` | `.users[1].*` | Every logical child, the same set as `[]`. |
 | `..` | `..` | The node and all descendants, depth-first pre-order, each visited once. |
 | `..name` | `..name` | Recursive descent filtered by field `name`, applied to each visited node. |
-| `@name` | `@id` | The key node of a matching map pair, or the attribute-name node of a matching element attribute. Never the value. |
+| `@name` | `@id`, `@"data-id"` | The key node of a matching map pair, or the attribute-name node of a matching element attribute. Never the value. Use the quoted form when the name contains spaces or punctuation. |
 | `[path op lit]` | `.users[] [.age >= 30]` | Keep the current node when evaluating `path` against it yields any scalar that satisfies the comparison. |
 | `stage \| stage` | `.users[] \| .name` | Feed every result of the left stage to the right stage. |
 
