@@ -13,9 +13,9 @@
 //!
 //! Fields are read with the given delimiter (`--delim`, a comma by default,
 //! or a tab for a `.tsv` file), RFC 4180 quoting (`"` … `""` … `"`, with
-//! delimiters, quotes, CR and LF allowed inside the quotes), and both LF and
-//! CRLF record endings. A leading UTF-8 BOM is stripped and one trailing blank
-//! line is ignored.
+//! delimiters, quotes, CR and LF allowed inside the quotes), and LF, CRLF or
+//! lone CR record endings. A leading UTF-8 BOM is stripped and trailing blank
+//! lines are ignored.
 //!
 //! # Rejections and rendering
 //!
@@ -87,7 +87,7 @@ fn parse_csv(input: &str, opts: &Options) -> Result<Doc, ParseError> {
     let src = input.strip_prefix('\u{feff}').unwrap_or(input);
     let delim = opts.delim.unwrap_or(b',');
     let mut rows = parse_rows(src, delim)?;
-    // One trailing blank line is a file artefact, not a row. A quoted empty
+    // Trailing blank lines are file artefacts, not rows. A quoted empty
     // field (`""`) is a real value and is kept.
     while rows
         .last()

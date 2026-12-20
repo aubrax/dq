@@ -306,6 +306,29 @@ pub fn nested_too_deeply() -> RenderError {
     RenderError::new(format!("document nested too deeply (limit {MAX_DEPTH})"))
 }
 
+/// Markup projections cannot carry a NUL character; reject one in any text a
+/// projected document would emit.
+pub fn reject_nul(doc: &Doc, format: &str) -> Result<(), RenderError> {
+    for node in &doc.arena {
+        let text = match node {
+            Node::Scalar {
+                lit: Lit::Str(text) | Lit::Raw(text),
+                ..
+            } => text.as_ref(),
+            Node::Scalar { span, .. } | Node::Comment { span } | Node::Raw { span, .. } => {
+                doc.slice(*span)
+            }
+            _ => continue,
+        };
+        if text.contains('\0') {
+            return Err(RenderError::new(format!(
+                "{format} cannot represent a NUL character"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// A human name for a node kind, for error messages.
 pub fn kind_name(src: &Doc, id: NodeId) -> &'static str {
     match src.node(id) {

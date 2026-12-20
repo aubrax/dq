@@ -8,6 +8,9 @@ use crate::core::doc::TokKind;
 use crate::core::sink::Sink;
 use crate::formats::Options;
 
+/// Largest indentation the CLI accepts and the writer emits, in spaces.
+pub const MAX_INDENT: usize = 64;
+
 /// How a document should be laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
@@ -143,7 +146,7 @@ pub struct Writer<'a> {
 impl<'a> Writer<'a> {
     pub fn new(sink: &'a mut dyn Sink, opts: &RenderOpts) -> Self {
         let (pretty, indent) = match opts.style {
-            Style::Pretty { indent } => (true, indent),
+            Style::Pretty { indent } => (true, indent.min(MAX_INDENT)),
             Style::Minify => (false, 0),
         };
         Self {
@@ -167,7 +170,8 @@ impl<'a> Writer<'a> {
     pub fn nl(&mut self) {
         if self.pretty {
             self.sink.newline();
-            self.sink.spaces(self.depth * self.indent);
+            let spaces = self.depth.checked_mul(self.indent).unwrap_or(0);
+            self.sink.spaces(spaces);
         }
     }
 
@@ -184,5 +188,26 @@ impl<'a> Writer<'a> {
 
     pub fn leave(&mut self) {
         self.depth = self.depth.saturating_sub(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::sink::PlainSink;
+
+    #[test]
+    fn huge_indent_is_clamped_without_overflow() {
+        let mut sink = PlainSink::new();
+        let opts = RenderOpts {
+            style: Style::Pretty { indent: usize::MAX },
+            ..Default::default()
+        };
+        {
+            let mut writer = Writer::new(&mut sink, &opts);
+            writer.enter();
+            writer.nl();
+        }
+        assert_eq!(sink.into_string(), format!("\n{}", " ".repeat(MAX_INDENT)));
     }
 }

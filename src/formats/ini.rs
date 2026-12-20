@@ -18,9 +18,11 @@
 //! trailing comment. There is no interpolation and no backslash continuation:
 //! a value that ends in `\` is rejected with `line:col`.
 //!
-//! A duplicate key in the same section keeps the last value and prints a
-//! warning on stderr naming the key and its line. A duplicate section header
-//! merges into the section that already exists.
+//! A duplicate key in the same section keeps the last value and records a
+//! warning diagnostic naming the key and its line in
+//! [`Doc::diagnostics`](crate::core::doc::Doc::diagnostics); the CLI prints it
+//! to stderr once. A duplicate section header merges into the section that
+//! already exists.
 //!
 //! # Rendering
 //!
@@ -214,8 +216,11 @@ impl Builder {
 /// `[section]` header.
 fn sniff_ini(head: &[u8]) -> Sniff {
     let rest = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
-    for line in rest.split(|&byte| byte == b'\n') {
-        let line = trim_ascii(line);
+    let lines: Vec<&[u8]> = rest.split(|&byte| byte == b'\n').map(trim_ascii).collect();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        index += 1;
         if line.is_empty() || matches!(line[0], b'#' | b';') {
             continue;
         }
@@ -224,9 +229,34 @@ fn sniff_ini(head: &[u8]) -> Sniff {
                 .iter()
                 .position(|&byte| byte == b']')
                 .is_some_and(|close| close > 1);
-        return if header { Sniff::WEAK } else { Sniff::NONE };
+        if !header {
+            return Sniff::NONE;
+        }
+        // A `[header]` followed by `key =`/`key:` lines is a strong INI
+        // signal; a header alone is only weak.
+        for &next in &lines[index..] {
+            if next.is_empty() || matches!(next[0], b'#' | b';') {
+                continue;
+            }
+            if entry_line(next) {
+                return Sniff::LIKELY;
+            }
+        }
+        return Sniff::WEAK;
     }
     Sniff::NONE
+}
+
+/// A `key = value` or `key: value` line, for sniffing.
+fn entry_line(line: &[u8]) -> bool {
+    let Some(separator) = line.iter().position(|&byte| matches!(byte, b'=' | b':')) else {
+        return false;
+    };
+    let key = trim_ascii(&line[..separator]);
+    !key.is_empty()
+        && key
+            .iter()
+            .all(|&byte| !matches!(byte, b'[' | b']' | b'#' | b';'))
 }
 
 fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
@@ -409,9 +439,9 @@ impl<'a> Parser<'a> {
         let existing = self.find_pair(self.current, &key);
         match existing {
             Some(pair) => {
-                eprintln!(
-                    "dq: warning: duplicate key '{key}' on line {number}; the last value wins"
-                );
+                self.doc.diagnostics.push(format!(
+                    "warning: duplicate key '{key}' on line {number}; the last value wins"
+                ));
                 if let Some(Node::Pair { value: slot, .. }) = self.doc.node_mut(pair) {
                     *slot = value;
                 }
@@ -776,6 +806,12 @@ mod tests {
     #[test]
     fn duplicates_last_win_and_sections_merge() {
         let doc = parse("[a]\nx = 1\nx = 2\n[a]\ny = 3\n");
+        assert_eq!(doc.diagnostics.len(), 1);
+        assert!(
+            doc.diagnostics[0].contains("duplicate key 'x' on line 3"),
+            "{:?}",
+            doc.diagnostics
+        );
         assert_eq!(value(&doc, Some("a"), "x"), "2");
         assert_eq!(value(&doc, Some("a"), "y"), "3");
         // One section pair, not two.
@@ -839,7 +875,8 @@ mod tests {
 
     #[test]
     fn sniff_finds_a_header_line() {
-        assert_eq!(Ini.sniff(b"[server]\nhost = x\n"), Sniff::WEAK);
+        assert_eq!(Ini.sniff(b"[server]\nhost = x\n"), Sniff::LIKELY);
+        assert_eq!(Ini.sniff(b"[server]\nhost: x\n"), Sniff::LIKELY);
         assert_eq!(Ini.sniff(b"# c\n\n; d\n[server]\n"), Sniff::WEAK);
         assert_eq!(Ini.sniff(b"key = value\n"), Sniff::NONE);
         assert_eq!(Ini.sniff(b"[]\n"), Sniff::NONE);

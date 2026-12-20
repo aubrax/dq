@@ -288,6 +288,8 @@ pub struct Doc {
     /// to tell a native tree from a foreign one that needs projection.
     pub fmt: &'static str,
     pub arena: Vec<Node>,
+    /// Non-fatal parser diagnostics, printed once to stderr by the CLI.
+    pub diagnostics: Vec<String>,
     /// Structural roles, derived by one walk on first use.
     roles: OnceCell<Roles>,
 }
@@ -302,6 +304,7 @@ impl Doc {
             arena: vec![Node::Root {
                 children: Vec::new(),
             }],
+            diagnostics: Vec::new(),
             roles: OnceCell::new(),
         }
     }

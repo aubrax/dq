@@ -1,17 +1,13 @@
 # `dq` probe findings
 
-Branch `feat/m1-json-core`, HEAD `4400aff`. Every probe below was run against the
-release binary (`target/release/dq`); the regression tests in
+Branch `feat/m1-json-core`; originally probed at HEAD `4400aff`. All findings
+below are fixed at this HEAD (`8066e1b`), in the commit range
+`463f019..8066e1b`; the findings are kept as history. Every probe below was run
+against the release binary (`target/release/dq`); the regression tests in
 `tests/regressions.rs` run the debug test binary.
 
-Run the pinned defects (all currently fail):
-
-```
-cargo test --test regressions -- --ignored
-```
-
-`cargo test --test regressions` is green: 13 pass, 18 ignored regression tests
-pinning the defects below (some families need more than one case).
+`cargo test --test regressions` is green: 46 tests pass, none ignored (the
+former `#[ignore]` markers were enabled in `8516100`).
 
 ## Probe results
 
@@ -115,7 +111,7 @@ pinning the defects below (some families need more than one case).
 15. **F15 (low) — XML does not normalise a lone CR** in text or attribute values
     (XML 1.0 §2.11 requires CR/CRLF → LF). `src/formats/xml.rs:293+`.
 
-No source file was changed. F1, F2, F3, F5, F6, F7, F8, F9, F10, F11 and F12
-are pinned by `#[ignore]` tests whose names carry the finding id; F4, F13, F14
-and F15 are reported only (F4 conflicts with an existing assertion, F13/F14/F15
-are cross-cutting or low severity).
+When this probe was written no source file was changed. F1, F2, F3, F5, F6,
+F7, F8, F9, F10, F11 and F12 are now covered by the un-ignored tests in
+`tests/regressions.rs`; F4, F13, F14 and F15 are covered by the fixes and
+tests landed in the same commit range.

@@ -205,6 +205,13 @@ fn by_extension(extension: &str) -> Option<&'static dyn Format> {
 
 /// Pick a format from the file extension, falling back to content sniffing.
 /// `None` means no format recognised the input.
+///
+/// Sniffing walks [`FORMATS`] in registration order (`json`, `xml`, `html`,
+/// `toml`, `yaml`, `csv`, `ini`) and keeps the first format with the highest
+/// confidence, so equal-confidence ties resolve by that order. In particular a
+/// `[table]` header followed by `key = value` lines matches both TOML and INI
+/// as `LIKELY`; TOML wins because it is registered earlier, and both parse
+/// `[s]\na = 1` successfully.
 pub fn detect(path: Option<&Path>, head: &[u8]) -> Option<&'static dyn Format> {
     if let Some(extension) = path.and_then(Path::extension).and_then(|ext| ext.to_str())
         && let Some(format) = by_extension(extension)
@@ -382,5 +389,31 @@ mod tests {
             Some("xml")
         );
         assert!(detect(None, b"some words").is_none());
+    }
+
+    #[test]
+    fn detect_resolves_sniff_conflicts_deterministically() {
+        let cases: &[(&[u8], &str)] = &[
+            // JSON object vs. YAML flow mapping.
+            (b"{\"a\": 1}\n", "json"),
+            // JSON array vs. TOML/INI table header and YAML sequence.
+            (b"[1, 2]\n", "json"),
+            // TOML vs. INI and JSON array: a header plus `key =` lines is a
+            // tie between TOML and INI resolved by registration order.
+            (b"[s]\na = 1\n", "toml"),
+            // INI only: TOML does not accept `key:`.
+            (b"[s]\na: 1\n", "ini"),
+            // XML vs. HTML: both sniff `[`-less tags weakly, XML is first.
+            (b"<root><a/></root>", "xml"),
+            // HTML vs. XML: a known HTML root tag raises HTML to LIKELY.
+            (b"<html><body>x</body></html>", "html"),
+            // Shared JSON/YAML bracket skips; a YAML document stream marker
+            // is a strong YAML signal and JSON rejects it.
+            (b"---\na: 1\n---\nb: 2\n", "yaml"),
+        ];
+        for (head, expected) in cases {
+            let got = detect(None, head).map(|format| format.name());
+            assert_eq!(got, Some(*expected), "{:?}", String::from_utf8_lossy(head));
+        }
     }
 }

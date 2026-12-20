@@ -1,4 +1,4 @@
-//! Hand-written command line: four commands, explicit exit codes.
+//! Hand-written command line: five commands, explicit exit codes.
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
@@ -10,7 +10,7 @@ use crate::formats::convert;
 use crate::formats::{self, Format, Options};
 use crate::query::{self, print};
 use crate::render::ansi::AnsiSink;
-use crate::render::{RenderOpts, Style, theme};
+use crate::render::{MAX_INDENT, RenderOpts, Style, theme};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_USAGE: i32 = 1;
@@ -19,7 +19,7 @@ pub const EXIT_EMPTY: i32 = 3;
 pub const EXIT_IO: i32 = 4;
 
 const USAGE: &str = "\
-dq - jq for many formats (M8: conversion between formats)
+dq - jq for many formats
 
 usage:
   dq fmt     [--from F] [--color WHEN] [--delim C] [--no-header]
@@ -123,6 +123,7 @@ struct Loaded {
 fn load_document(
     input: &str,
     forced: Option<&'static dyn Format>,
+    target: Option<&'static dyn Format>,
     opts: &Options,
 ) -> Result<Loaded, i32> {
     let label = label_for(input);
@@ -141,16 +142,24 @@ fn load_document(
         }
     };
     let format = forced.unwrap_or_else(|| detect_for(input, text.as_bytes()));
+    if let Err(err) = validate_options(format, target, opts) {
+        return Err(usage_error(&err));
+    }
     let mut opts = *opts;
     if opts.delim.is_none() && format.options().delim && has_extension(input, "tsv") {
         opts.delim = Some(b'\t');
     }
     match format.parse(&text, &opts) {
-        Ok(doc) => Ok(Loaded {
-            doc,
-            format,
-            raw: text,
-        }),
+        Ok(doc) => {
+            for diagnostic in &doc.diagnostics {
+                eprintln!("dq: {diagnostic}");
+            }
+            Ok(Loaded {
+                doc,
+                format,
+                raw: text,
+            })
+        }
         Err(err) => {
             eprintln!("dq: {label}: {err}");
             Err(EXIT_PARSE)
@@ -228,6 +237,18 @@ fn parse_delim(value: &str) -> Result<u8, String> {
         ));
     }
     Ok(byte)
+}
+
+fn parse_indent(value: &str) -> Result<usize, String> {
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|_| "--indent needs a non-negative integer".to_string())?;
+    if parsed > MAX_INDENT {
+        return Err(format!(
+            "--indent must be at most {MAX_INDENT}, not {parsed}"
+        ));
+    }
+    Ok(parsed)
 }
 
 fn inputs(files: Vec<String>) -> Vec<String> {
@@ -308,26 +329,28 @@ fn cmd_fmt(args: &[String]) -> i32 {
             }
             minify = true;
         } else if arg == "--indent" {
-            match args.get(index + 1).map(|value| value.parse::<usize>()) {
-                Some(Ok(value)) => {
-                    if minify {
-                        return usage_error("--indent conflicts with --minify");
+            match args.get(index + 1) {
+                Some(value) => match parse_indent(value) {
+                    Ok(value) => {
+                        if minify {
+                            return usage_error("--indent conflicts with --minify");
+                        }
+                        indent = Some(value);
+                        index += 1;
                     }
-                    indent = Some(value);
-                    index += 1;
-                }
-                Some(Err(_)) => return usage_error("--indent needs a non-negative integer"),
+                    Err(err) => return usage_error(&err),
+                },
                 None => return usage_error("--indent needs a value"),
             }
         } else if let Some(value) = arg.strip_prefix("--indent=") {
-            match value.parse::<usize>() {
+            match parse_indent(value) {
                 Ok(value) => {
                     if minify {
                         return usage_error("--indent conflicts with --minify");
                     }
                     indent = Some(value);
                 }
-                Err(_) => return usage_error("--indent needs a non-negative integer"),
+                Err(err) => return usage_error(&err),
             }
         } else if arg.starts_with('-') {
             return usage_error(&format!("unknown option '{arg}'"));
@@ -353,13 +376,10 @@ fn cmd_fmt(args: &[String]) -> i32 {
     let mut out = stdout.lock();
     let color = color.enabled();
     for input in &inputs(files) {
-        let Loaded { doc, format, .. } = match load_document(input, forced, &options) {
+        let Loaded { doc, format, .. } = match load_document(input, forced, None, &options) {
             Ok(loaded) => loaded,
             Err(code) => return code,
         };
-        if let Err(err) = validate_options(format, None, &options) {
-            return usage_error(&err);
-        }
         let mut render_options = options;
         if render_options.delim.is_none() && format.options().delim && has_extension(input, "tsv") {
             render_options.delim = Some(b'\t');
@@ -489,26 +509,28 @@ fn cmd_convert(args: &[String]) -> i32 {
             }
             minify = true;
         } else if arg == "--indent" {
-            match args.get(index + 1).map(|value| value.parse::<usize>()) {
-                Some(Ok(value)) => {
-                    if minify {
-                        return usage_error("--indent conflicts with --minify");
+            match args.get(index + 1) {
+                Some(value) => match parse_indent(value) {
+                    Ok(value) => {
+                        if minify {
+                            return usage_error("--indent conflicts with --minify");
+                        }
+                        indent = Some(value);
+                        index += 1;
                     }
-                    indent = Some(value);
-                    index += 1;
-                }
-                Some(Err(_)) => return usage_error("--indent needs a non-negative integer"),
+                    Err(err) => return usage_error(&err),
+                },
                 None => return usage_error("--indent needs a value"),
             }
         } else if let Some(value) = arg.strip_prefix("--indent=") {
-            match value.parse::<usize>() {
+            match parse_indent(value) {
                 Ok(value) => {
                     if minify {
                         return usage_error("--indent conflicts with --minify");
                     }
                     indent = Some(value);
                 }
-                Err(_) => return usage_error("--indent needs a non-negative integer"),
+                Err(err) => return usage_error(&err),
             }
         } else if arg.starts_with('-') {
             return usage_error(&format!("unknown option '{arg}'"));
@@ -548,13 +570,10 @@ fn cmd_convert(args: &[String]) -> i32 {
     let mut out = stdout.lock();
     let color = color.enabled();
     for input in &inputs(files) {
-        let Loaded { doc, format, .. } = match load_document(input, forced, &options) {
+        let Loaded { doc, .. } = match load_document(input, forced, Some(target), &options) {
             Ok(loaded) => loaded,
             Err(code) => return code,
         };
-        if let Err(err) = validate_options(format, Some(target), &options) {
-            return usage_error(&err);
-        }
         let mut render_options = options;
         if render_options.delim.is_none() && target.options().delim && has_extension(input, "tsv") {
             render_options.delim = Some(b'\t');
@@ -717,17 +736,14 @@ fn cmd_query(args: &[String]) -> i32 {
     let mut total = 0_usize;
     let color = color.enabled();
     for input in &inputs(files) {
-        let Loaded { doc, format, .. } = match load_document(input, forced, &options) {
+        let Loaded { doc, .. } = match load_document(input, forced, None, &options) {
             Ok(loaded) => loaded,
             Err(code) => return code,
         };
-        if let Err(err) = validate_options(format, None, &options) {
-            return usage_error(&err);
-        }
         for id in match query::eval(&doc, &program) {
             Ok(ids) => ids,
             Err(err) => {
-                eprintln!("dq: {err}");
+                eprintln!("dq: {input}: {err}");
                 return EXIT_USAGE;
             }
         } {
@@ -818,10 +834,11 @@ fn cmd_hl(args: &[String]) -> i32 {
     let mut out = stdout.lock();
     let color = color.enabled();
     for input in &inputs(files) {
-        let Loaded { doc, format, raw } = match load_document(input, forced, &Options::default()) {
-            Ok(loaded) => loaded,
-            Err(code) => return code,
-        };
+        let Loaded { doc, format, raw } =
+            match load_document(input, forced, None, &Options::default()) {
+                Ok(loaded) => loaded,
+                Err(code) => return code,
+            };
         let mut plain = PlainSink::new();
         if color {
             let mut sink = AnsiSink::new(&mut plain, &theme::DEFAULT);
@@ -889,8 +906,15 @@ fn column(values: &[&'static str], prefix: &str) -> String {
 }
 
 fn cmd_formats(args: &[String]) -> i32 {
-    if let Some(arg) = args.first() {
-        return usage_error(&format!("formats takes no arguments, got '{arg}'"));
+    match args {
+        [] => {}
+        [arg] if arg == "-h" || arg == "--help" => {
+            println!("{USAGE}");
+            return EXIT_OK;
+        }
+        [arg, ..] => {
+            return usage_error(&format!("formats takes no arguments, got '{arg}'"));
+        }
     }
     let mut list = formats::formats().to_vec();
     list.sort_by_key(|format| format.name());

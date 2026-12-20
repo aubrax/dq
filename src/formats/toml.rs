@@ -261,23 +261,71 @@ mod projection_tests {
     }
 }
 
-/// Low-confidence sniff: a bare `key = value` line. A table header alone is
-/// not enough, because JSON arrays start with `[` too.
+/// Sniff TOML: a bare `key = value` line is weak; a first non-blank line that
+/// is a `[table]` header followed by `key = value` lines is likely. A header
+/// alone is not enough, because JSON arrays start with `[` too.
 fn sniff_toml(head: &[u8]) -> Sniff {
     let rest = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
-    for line in rest.split(|&byte| byte == b'\n') {
-        let line = trim_ascii(line);
-        if line.is_empty() || line[0] == b'#' || line[0] == b'[' {
-            continue;
-        }
-        if let Some(eq) = line.iter().position(|&byte| byte == b'=') {
-            let key = trim_ascii(&line[..eq]);
-            if plausible_key(key) {
-                return Sniff::WEAK;
+    let lines: Vec<&[u8]> = rest.split(|&byte| byte == b'\n').map(trim_ascii).collect();
+    let Some(first) = lines
+        .iter()
+        .position(|line| !line.is_empty() && line[0] != b'#')
+    else {
+        return Sniff::NONE;
+    };
+    if table_header(lines[first]) {
+        for &line in &lines[first + 1..] {
+            if line.is_empty() || line[0] == b'#' {
+                continue;
+            }
+            if key_value(line) {
+                return Sniff::LIKELY;
             }
         }
+        return Sniff::NONE;
+    }
+    if key_value(lines[first]) {
+        return Sniff::WEAK;
     }
     Sniff::NONE
+}
+
+fn key_value(line: &[u8]) -> bool {
+    let Some(eq) = line.iter().position(|&byte| byte == b'=') else {
+        return false;
+    };
+    plausible_key(trim_ascii(&line[..eq]))
+}
+
+fn table_header(line: &[u8]) -> bool {
+    let mut rest = match line.strip_prefix(b"[") {
+        Some(rest) => rest,
+        None => return false,
+    };
+    if let Some(inner) = rest.strip_prefix(b"[") {
+        rest = inner;
+        let Some(close) = rest.iter().position(|&byte| byte == b']') else {
+            return false;
+        };
+        if rest.get(close + 1) != Some(&b']') {
+            return false;
+        }
+        let name = trim_ascii(&rest[..close]);
+        return plausible_header_name(name);
+    }
+    let Some(close) = rest.iter().position(|&byte| byte == b']') else {
+        return false;
+    };
+    let name = trim_ascii(&rest[..close]);
+    let after = trim_ascii(&rest[close + 1..]);
+    (after.is_empty() || after.first() == Some(&b'#')) && plausible_header_name(name)
+}
+
+fn plausible_header_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.iter().all(|&byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b' ' | b'"' | b'\'')
+        })
 }
 
 fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
@@ -2429,6 +2477,8 @@ name = "beta"
     #[test]
     fn sniff_is_low_confidence_and_ignores_array_headers() {
         assert_eq!(Toml.sniff(b"[server]\n"), Sniff::NONE);
+        assert_eq!(Toml.sniff(b"[server]\nhost = \"x\"\n"), Sniff::LIKELY);
+        assert_eq!(Toml.sniff(b"[[server]]\nport = 1\n"), Sniff::LIKELY);
         assert_eq!(Toml.sniff(b"title = \"x\"\n"), Sniff::WEAK);
         assert_eq!(Toml.sniff(b"# c\nname = 1\n"), Sniff::WEAK);
         assert_eq!(Toml.sniff(b"{\"a\": 1}"), Sniff::NONE);

@@ -230,3 +230,83 @@ fn empty_input_is_a_parse_error() {
     assert_eq!(code(&output), 2);
     assert!(stderr(&output).contains("empty document"));
 }
+
+#[test]
+fn stdin_table_header_parses_without_error() {
+    let output = run_with_stdin(&["fmt"], b"[s]\na=1\n");
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert_eq!(stdout(&output), "[s]\na = 1\n");
+}
+
+#[test]
+fn formats_help_exits_zero() {
+    for flag in ["-h", "--help"] {
+        let output = run(&["formats", flag]);
+        assert_eq!(code(&output), 0, "{flag}: {}", stderr(&output));
+        assert!(stdout(&output).contains("usage:"), "{flag}");
+        assert!(stderr(&output).is_empty(), "{flag}");
+    }
+}
+
+#[test]
+fn indent_above_the_cap_is_a_usage_error() {
+    for args in [
+        vec!["fmt", "--indent", "65"],
+        vec!["fmt", "--indent=18446744073709551615"],
+        vec!["convert", "--to", "json", "--indent", "65"],
+    ] {
+        let output = run_with_stdin(&args, b"{\"a\":1}");
+        assert_eq!(code(&output), 1, "{args:?}: {}", stderr(&output));
+        assert!(stderr(&output).contains("--indent"), "{args:?}");
+    }
+    let max = run_with_stdin(&["convert", "--to", "json", "--indent", "64"], b"{\"a\":1}");
+    assert_eq!(code(&max), 0, "{}", stderr(&max));
+}
+
+#[test]
+fn root_is_rejected_when_no_target_supports_it() {
+    let cases: &[&[&str]] = &[
+        &["fmt", "--root", "x"],
+        &["convert", "--to", "json", "--root", "x"],
+        &["query", "--root", "x", "."],
+        &["hl", "--root", "x"],
+        &["formats", "--root", "x"],
+    ];
+    for args in cases {
+        let output = run_with_stdin(args, b"{}");
+        assert_eq!(code(&output), 1, "{args:?}: {}", stderr(&output));
+        assert!(stderr(&output).contains("--root"), "{args:?}");
+    }
+}
+
+#[test]
+fn delim_is_rejected_when_neither_side_is_csv() {
+    let cases: &[&[&str]] = &[
+        &["fmt", "--delim", ","],
+        &["convert", "--to", "json", "--delim", ","],
+        &["query", "--delim", ",", "."],
+        &["hl", "--delim", ","],
+        &["formats", "--delim", ","],
+    ];
+    for args in cases {
+        let output = run_with_stdin(args, b"{}");
+        assert_eq!(code(&output), 1, "{args:?}: {}", stderr(&output));
+        assert!(stderr(&output).contains("--delim"), "{args:?}");
+    }
+}
+
+#[test]
+fn no_header_is_rejected_when_neither_side_is_csv() {
+    let cases: &[&[&str]] = &[
+        &["fmt", "--no-header"],
+        &["convert", "--to", "json", "--no-header"],
+        &["query", "--no-header", "."],
+        &["hl", "--no-header"],
+        &["formats", "--no-header"],
+    ];
+    for args in cases {
+        let output = run_with_stdin(args, b"{}");
+        assert_eq!(code(&output), 1, "{args:?}: {}", stderr(&output));
+        assert!(stderr(&output).contains("--no-header"), "{args:?}");
+    }
+}

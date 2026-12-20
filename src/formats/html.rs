@@ -23,8 +23,8 @@
 //! * a leading UTF-8 BOM is stripped, and every NUL in the input is replaced
 //!   with U+FFFD as HTML5 input-stream preprocessing requires.
 //!
-//! Truly unbalanced markup (an unterminated start tag or quoted value) is the
-//! only fatal condition; stray close tags are ignored.
+//! Truly unbalanced markup (an unterminated start tag or quoted value) and
+//! nesting past the depth limit are fatal; stray close tags are ignored.
 
 use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
@@ -193,7 +193,9 @@ fn project_html(source: &Doc, opts: &RenderOpts) -> Result<Doc, RenderError> {
     let root = builder.root();
     builder.push_child(root, doctype);
     builder.push_child(root, html_element);
-    Ok(builder.into_doc())
+    let projected = builder.into_doc();
+    project::reject_nul(&projected, "HTML")?;
+    Ok(projected)
 }
 
 const VOID: &[&str] = &[

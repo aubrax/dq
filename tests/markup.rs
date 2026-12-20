@@ -340,3 +340,27 @@ fn root_field_matches_past_a_prolog_or_doctype() {
     let json_dot = run_with_stdin(&["query", "--from", "json", "."], b"{\"k\":1}");
     assert_eq!(stdout(&json_dot), "{\"k\":1}\n");
 }
+
+#[test]
+fn xml_rejects_nul_and_markup_targets_reject_projected_nul() {
+    let xml = run_with_stdin(&["fmt", "--from", "xml"], b"<a>x\x00y</a>");
+    assert_eq!(code(&xml), 2, "{}", stderr(&xml));
+    let err = stderr(&xml);
+    assert!(err.contains("1:5"), "{err:?}");
+    assert!(err.contains("NUL"), "{err:?}");
+    assert!(stdout(&xml).is_empty());
+
+    for target in ["xml", "html"] {
+        let output = run_with_stdin(
+            &["convert", "--from", "json", "--to", target, "-"],
+            br#"{"a":"x\u0000y"}"#,
+        );
+        assert_eq!(code(&output), 2, "{target}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("NUL"),
+            "{target}: {}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty(), "{target}");
+    }
+}

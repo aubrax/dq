@@ -22,7 +22,7 @@
 //! with no content yields nothing (exit 3).
 //!
 //! The element projection is the bridge to HTML and XML: their query results
-//! print as the JSON shape above until those formats get a native renderer.
+//! print as the JSON shape above.
 
 use crate::core::doc::{Doc, Node, NodeId, scalar_text};
 use crate::core::error::RenderError;

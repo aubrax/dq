@@ -270,3 +270,23 @@ fn query_errors_exit_one_and_name_a_column() {
         );
     }
 }
+
+#[test]
+fn evaluation_errors_name_the_file_they_came_from() {
+    let file = golden("input/sample.json");
+    let from_file = run_with_stdin(&["query", ".[.nested.nil > 1]", &file], "{}");
+    assert_eq!(code(&from_file), 1, "{}", stderr(&from_file));
+    assert!(
+        stderr(&from_file).starts_with(&format!("dq: {file}:")),
+        "{:?}",
+        stderr(&from_file)
+    );
+
+    let from_stdin = run_with_stdin(&["query", ".[.flag > 1]"], r#"{"flag":true}"#);
+    assert_eq!(code(&from_stdin), 1);
+    assert!(
+        stderr(&from_stdin).starts_with("dq: -:"),
+        "{:?}",
+        stderr(&from_stdin)
+    );
+}

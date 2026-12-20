@@ -57,17 +57,31 @@ fn project_json(source: &Doc) -> Result<Doc, RenderError> {
 
 fn sniff_json(head: &[u8]) -> Sniff {
     let rest = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
-    for &byte in rest {
-        match byte {
-            b' ' | b'\t' | b'\n' | b'\r' => {}
-            // A container start is the strongest JSON signal.
-            b'{' | b'[' => return Sniff::LIKELY,
-            // Scalars are valid JSON, but text can start the same way.
-            b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => return Sniff::WEAK,
-            _ => return Sniff::NONE,
+    let Some(start) = rest
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+    else {
+        return Sniff::NONE;
+    };
+    match rest[start] {
+        // An object start is the strongest JSON signal.
+        b'{' => Sniff::LIKELY,
+        b'[' => {
+            // `[header]` is a TOML/INI table, so `[` is only a strong JSON
+            // signal when the next non-space byte can start a JSON value or
+            // close an empty array.
+            let next = rest[start + 1..]
+                .iter()
+                .find(|&&byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
+            match next {
+                Some(b']' | b'{' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n') => Sniff::LIKELY,
+                _ => Sniff::WEAK,
+            }
         }
+        // Scalars are valid JSON, but text can start the same way.
+        b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => Sniff::WEAK,
+        _ => Sniff::NONE,
     }
-    Sniff::NONE
 }
 
 /// Render one node of a JSON document. `Format::render` renders the root;

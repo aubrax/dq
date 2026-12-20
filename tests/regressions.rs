@@ -445,10 +445,21 @@ fn exit_codes_follow_the_documented_table() {
 
     // 0: a successful, non-empty query.
     assert_eq!(code(&run_with_stdin(&["query", ".."], b"{\"a\":1}")), 0);
-    // 0: a large indent is legal.
+    // 0: the largest indent is legal; one more is a usage error.
     assert_eq!(
-        code(&run_with_stdin(&["fmt", "--indent", "100"], b"{\"a\":1}")),
+        code(&run_with_stdin(&["fmt", "--indent", "64"], b"{\"a\":1}")),
         0
+    );
+    assert_eq!(
+        code(&run_with_stdin(&["fmt", "--indent", "65"], b"{\"a\":1}")),
+        1
+    );
+    assert_eq!(
+        code(&run_with_stdin(
+            &["fmt", "--indent", "18446744073709551615"],
+            b"{\"a\":1}"
+        )),
+        1
     );
     // 2: parse errors.
     assert_eq!(

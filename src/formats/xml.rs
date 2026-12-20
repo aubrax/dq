@@ -12,14 +12,13 @@
 //! * text, with the five predefined entities and `&#N;` / `&#xH;` decoded;
 //! * comments and CDATA sections, the latter kept verbatim as [`Node::Raw`].
 //!
-//! Text and attribute values are decoded by the renderer and re-encoded on
-//! output. The format-neutral [`Doc::leaf_text`] cannot decode XML entities
-//! without touching the core, so a query that prints a leaf keeps its source
-//! spelling (`&amp;`), while `dq fmt` and `dq hl` are correct.
+//! Text and attribute values are decoded into the tree, so queries see the
+//! decoded text, and the renderer re-encodes them exactly once on output.
 //!
-//! The document body is rejected with `line:col` for DOCTYPE/DTD, unknown
-//! named entities, mismatched or unclosed tags, duplicate attributes, `<` in
-//! an attribute value, and non-whitespace text outside the root element.
+//! The document body is rejected with `line:col` for NUL characters,
+//! DOCTYPE/DTD, unknown named entities, mismatched or unclosed tags, duplicate
+//! attributes, `<` in an attribute value, and non-whitespace text outside the
+//! root element.
 
 use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
@@ -161,7 +160,9 @@ fn project_xml(source: &Doc, opts: &RenderOpts) -> Result<Doc, RenderError> {
     };
     let root = builder.root();
     builder.push_child(root, element);
-    Ok(builder.into_doc())
+    let projected = builder.into_doc();
+    project::reject_nul(&projected, "XML")?;
+    Ok(projected)
 }
 
 fn sniff_xml(head: &[u8]) -> Sniff {
@@ -382,6 +383,13 @@ fn is_name_char(byte: u8) -> bool {
 
 fn parse_xml(input: &str) -> Result<Doc, ParseError> {
     let src = input.strip_prefix('\u{feff}').unwrap_or(input);
+    if let Some(offset) = src.find('\0') {
+        return Err(ParseError::new(
+            src,
+            Span::new(offset, offset + 1),
+            "NUL character is not allowed in XML",
+        ));
+    }
     let mut parser = Parser::new(src);
     let mut doc = Doc::new("xml");
     doc.src.push_str(src);
