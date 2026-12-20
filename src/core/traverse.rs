@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use super::doc::{Doc, Node, NodeId, TokKind};
+use super::doc::{Doc, Node, NodeId, Span, TokKind};
 
 /// Children of a container, in document order.
 pub fn children(doc: &Doc, id: NodeId) -> &[NodeId] {
@@ -46,6 +46,15 @@ pub fn content(doc: &Doc, id: NodeId) -> Vec<NodeId> {
             )
         })
         .collect()
+}
+
+/// The decoded text of a `Raw` token: XML CDATA markers are removed; other raw
+/// tokens (HTML raw text, TOML date-times) already hold text.
+pub fn raw_text(doc: &Doc, span: Span) -> &str {
+    let text = doc.slice(span);
+    text.strip_prefix("<![CDATA[")
+        .and_then(|rest| rest.strip_suffix("]]>"))
+        .unwrap_or(text)
 }
 
 /// Keys and values of a map, in document order. Duplicate keys are kept.

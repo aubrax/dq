@@ -2,8 +2,8 @@
 //!
 //! # Result contract
 //!
-//! A result is projected to JSON through the same node writer that renders a
-//! JSON document:
+//! A result is projected to JSON through the format-neutral node writer in
+//! `render::json` that also renders a JSON document:
 //!
 //! * scalars become JSON literals (numbers keep their source text);
 //! * a `Map` becomes an object, duplicate keys preserved in document order;
@@ -27,7 +27,7 @@
 use crate::core::doc::{Doc, Node, NodeId, scalar_text};
 use crate::core::error::RenderError;
 use crate::core::sink::Sink;
-use crate::formats::json;
+use crate::render::json::render_node;
 use crate::render::{RenderOpts, Style};
 
 fn minified() -> RenderOpts {
@@ -51,5 +51,5 @@ pub fn write_result(
         sink.text(&scalar_text(doc, id)?);
         return Ok(());
     }
-    json::render_node(doc, id, &minified(), sink)
+    render_node(doc, id, &minified(), sink)
 }

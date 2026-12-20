@@ -23,10 +23,7 @@ The intended dependency direction is:
 core <- render, query, formats <- cli <- main
 ```
 
-`core` has no dependency on the other top-level modules. Two direct references cross the layers and should be kept in mind when moving code:
-
-- `src/render/mod.rs` defines `RenderOpts` containing `formats::Options`, so `render` names `formats` while `formats` uses `render::{RenderOpts, Style, Writer}`.
-- `src/query/print.rs` calls `formats::json::render_node` to project query results.
+`core` has no dependency on the other top-level modules. One direct reference crosses the layers and should be kept in mind when moving code: `src/render/mod.rs` defines `RenderOpts` containing `formats::Options`, and `src/render/json.rs` reads `core::traverse::raw_text` and `formats::lexer::MAX_DEPTH`, so `render` names `formats` while `formats` uses `render::{RenderOpts, Style, Writer}`. `query` depends only on `core` and `render`; `cli` is the only module that owns the format registry.
 
 ### Core
 
@@ -36,13 +33,14 @@ core <- render, query, formats <- cli <- main
 | `src/core/doc.rs` | `Doc` arena, `Node`, `Span`, `ScalarKind`, `Lit`, `TokKind`, `scalar_text`, `format_float`; caches structural `Roles` on first use. |
 | `src/core/error.rs` | `ParseError` with span and one-based `line:col`, `RenderError`, `line_col`. |
 | `src/core/sink.rs` | `Sink` trait (`text`, `tok`, `newline`, `spaces`) and `PlainSink`; the default `tok` writes text unchanged. |
-| `src/core/traverse.rs` | Format-neutral walks: `children`, `each`, `content`, `pairs`, `tag_name`, `attr`, `text`, `leaves`, and the `Roles` map from node ids to structural `TokKind`s. |
+| `src/core/traverse.rs` | Format-neutral walks: `children`, `each`, `content`, `pairs`, `raw_text`, `tag_name`, `attr`, `text`, `leaves`, and the `Roles` map from node ids to structural `TokKind`s. |
 
 ### Render
 
 | Path | Responsibility |
 |---|---|
-| `src/render/mod.rs` | `Style`, `RenderOpts`, `MAX_INDENT`, JSON string escape/quote/unescape helpers, and `Writer` (indentation-aware pretty/minified output on a `Sink`). |
+| `src/render/mod.rs` | `Style`, `RenderOpts`, `MAX_INDENT`, re-exports of the JSON string escape/quote/unescape helpers, and `Writer` (indentation-aware pretty/minified output on a `Sink`). |
+| `src/render/json.rs` | The format-neutral canonical node-to-JSON projection (`render_node`) and the one implementation of JSON string escaping/quoting/unescaping; shared by the JSON format renderer and query result printing. |
 | `src/render/ansi.rs` | `Color` SGR (Select Graphic Rendition) codes and `AnsiSink`; the only code that builds ANSI escape sequences. |
 | `src/render/theme.rs` | The single `Theme` table and `DEFAULT` mapping every `TokKind` to a `Style`. |
 
@@ -52,17 +50,17 @@ core <- render, query, formats <- cli <- main
 |---|---|
 | `src/query/mod.rs` | Query lexer, recursive-descent parser, AST (`Program`, `Step`, `Condition`, `Op`, `Lit`) and `QueryError`; the grammar is documented at the top of this file. |
 | `src/query/eval.rs` | Frontier fold evaluating a `Program` against a `Doc`; field, index, child, attribute, recursion and predicate steps; comparison over canonical `Lit`. |
-| `src/query/print.rs` | Prints one query result as compact JSON via `formats::json::render_node`, or as raw scalar text with `-r`; documents the query result contract. |
+| `src/query/print.rs` | Prints one query result as compact JSON via `render::json::render_node`, or as raw scalar text with `-r`; documents the query result contract. |
 
 ### Formats
 
 | Path | Responsibility |
 |---|---|
-| `src/formats/mod.rs` | `Format` trait, `Sniff`, `Options`, `ParseOpts`, `OptionSupport`, registry `FORMATS`, `formats`, `by_name`, `detect`; conversion projection contract table. |
+| `src/formats/mod.rs` | `Format` trait, `Sniff`, `Options`, `ParseOpts`, `OptionSupport`, registry `FORMATS`, `formats`, `by_name`, `detect`, `detect_all`; conversion projection contract table. |
 | `src/formats/lexer.rs` | `MAX_DEPTH = 256` and `split_lines` (LF, CRLF, lone CR). |
 | `src/formats/project.rs` | Shared builders for foreign-tree projection: `Builder`, `MarkupBuilder`, `MarkupRules`, `elem_projection`, `element_name`, metadata helpers and `raw_text`. |
 | `src/formats/convert.rs` | `convert(target, source, opts, sink)` calls `target.render`; there is no target-name dispatch. |
-| `src/formats/json.rs` | Strict RFC 8259 JSON parser, renderer, sniffer and foreign projection. |
+| `src/formats/json.rs` | Strict RFC 8259 JSON parser, sniffer and foreign projection; rendering delegates to `render::json::render_node`. |
 | `src/formats/yaml.rs` | YAML 1.2 v1-subset parser, renderer, sniffer and projection. |
 | `src/formats/toml.rs` | TOML 1.0 v1-subset parser, renderer, sniffer and projection. |
 | `src/formats/xml.rs` | Strict XML 1.0 subset parser, renderer, sniffer and markup projection. |
@@ -84,7 +82,7 @@ core <- render, query, formats <- cli <- main
 | Hook | Purpose |
 |---|---|
 | `name`, `aliases`, `extensions` | Identity for `--from`, registry lookup and detection. Extensions are lowercase without a dot; aliases may not collide with other names or aliases. |
-| `sniff(&self, head: &[u8]) -> Sniff` | Guess from the first bytes. `Sniff::NONE`, `WEAK` and `LIKELY` map to confidence 0, 1 and 2. `detect` tries the file extension first, then walks `FORMATS` in registration order and keeps the highest confidence; equal confidence resolves by registration order. |
+| `sniff(&self, head: &[u8]) -> Sniff` | Guess from the first bytes. `Sniff::NONE`, `WEAK` and `LIKELY` map to confidence 0, 1 and 2. JSON claims `[` only when the bytes after it start a JSON array value (`[]`, `[{`, `["`, `[1`, `[-`, `[true`, `[false`, `[null`), so TOML/INI headers like `[table]` and `[t]` are not JSON. `detect_all` returns an extension match as the sole first candidate; otherwise it returns every format with a positive sniff, strongest confidence first, ties in registration order. The CLI tries candidates best-first and accepts the first that parses; if all fail it reports the first candidate's error. |
 | `options(&self) -> OptionSupport` | Opt in to command-line option groups: `delim` and `no_header` (CSV/TSV) and `root` (XML/HTML). The CLI validates `--delim`, `--no-header` and `--root` against this capability, not against format names. Most formats return the default, all false. |
 | `parse(&self, src: &str, opts: &ParseOpts) -> Result<Doc, ParseError>` | Parse into the shared tree. `ParseOpts` is an alias of `Options`, so CSV/TSV can read `delim` and `no_header`. |
 | `render(&self, doc: &Doc, opts: &RenderOpts, sink: &mut dyn Sink) -> Result<(), RenderError>` | Render a tree. A tree whose `doc.fmt` equals the format's name is native and renders directly; a foreign tree is projected into the target's native shape first. `RenderOpts` carries the style, the shared `Options`, and `root`. |
@@ -111,7 +109,7 @@ The query implementation has three stages:
 
 1. **Grammar** (`src/query/mod.rs`): `lex` produces tokens, the recursive-descent `Parser` produces `Program { stages: Vec<Vec<Step>> }`. A stage is a path of `Step`s; a predicate step carries a `Condition { path, op, lit, col }`. Parse errors carry an optional 1-based column.
 2. **Frontier fold** (`src/query/eval.rs`): `eval` starts with one frontier node and applies stages in order. A lone `.` stage at the document root expands to `traverse::content`, which drops prolog, doctype and comments and yields one value per document in a multi-document stream. Every other stage folds its steps left to right, applying each step to every node in the frontier. `apply` maps steps to operations on the format-neutral tree: `.name` reads map pairs or element attributes/child tags, `[]` and `.*` walk the logical child list, `[i]` indexes with negative-from-end support, `@name` (or `@"name"`) yields the key or attribute-name node, `..` walks descendants pre-order, and a predicate keeps a node when evaluating its relative path yields any scalar that satisfies the comparison. Missing children and scalar steps yield nothing; nodes are never invented. Comparisons read `Lit`, not source spelling; ordered comparisons against boolean or null are `QueryError`s.
-3. **Projector** (`src/query/print.rs`): each surviving node is printed as one compact JSON value via `formats::json::render_node`, or, with `-r`, a scalar is printed through `scalar_text` with no quotes. The result contract is documented in the module header of `src/query/print.rs`: scalars become JSON literals, maps become objects with duplicate keys preserved, sequences become arrays, elements become the `tag`/`attrs`/`children` object, raw tokens become JSON strings, and comments emit nothing. The element projection is the bridge between markup documents and JSON query output. The CLI returns exit 3 when no result was printed and exit 1 on an evaluation error.
+3. **Projector** (`src/query/print.rs`): each surviving node is printed as one compact JSON value via `render::json::render_node`, or, with `-r`, a scalar is printed through `scalar_text` with no quotes. The result contract is documented in the module header of `src/query/print.rs`: scalars become JSON literals, maps become objects with duplicate keys preserved, sequences become arrays, elements become the `tag`/`attrs`/`children` object, raw tokens become JSON strings, and comments emit nothing. The element projection is the bridge between markup documents and JSON query output. The CLI returns exit 3 when no result was printed and exit 1 on an evaluation error.
 
 The JSON conversion contract is documented in `src/formats/mod.rs`; the query result contract is documented in `src/query/print.rs`.
 
@@ -127,7 +125,7 @@ The registry comment in `src/formats/mod.rs` states the design: adding a format 
    - `render` with a native path when `doc.fmt == self.name()` and a foreign projection into the target's shape otherwise, using `formats::project` helpers and module-local rules;
    - `tok` only if the default `TokKind::from_node` classification is insufficient.
 2. Add `pub mod <name>;` to `src/formats/mod.rs`.
-3. Add a static instance and append it to `FORMATS` in `src/formats/mod.rs`. Order is significant: `detect` resolves equal sniff confidence by registration order.
+3. Add a static instance and append it to `FORMATS` in `src/formats/mod.rs`. Order is significant: `detect_all` resolves equal sniff confidence by registration order, and the CLI tries those candidates in order until one parses.
 4. Add `tests/golden/<name>/input/sample.<name>`. The `every_format_parses_its_own_golden` test in `src/formats/mod.rs` reads exactly that path, where `<name>` is the canonical format name. Add `tests/golden/<name>/pretty/`, `minify/` and `pretty.color` fixtures and end-to-end tests under `tests/` like the other formats.
 
 Rules that the shared tree and the existing modules depend on:

@@ -43,7 +43,7 @@ reading and suppresses the header row when writing CSV.
 --root NAME names the markup wrapper for --to xml/html (default root).
 
 EXPR is a jq-like path: .name, .\"key\", [\"key\"], [], [i], .*, .., ..name,
-@attr and [path op lit], with stages joined by '|'. Comparisons are
+@attr, @\"attr\" and [path op lit], with stages joined by '|'. Comparisons are
 == != < <= > >=; booleans and null only compare with == and !=.
 
 exit codes: 0 ok, 1 usage, 2 parse or render error, 3 empty query result,
@@ -141,30 +141,49 @@ fn load_document(
             return Err(EXIT_PARSE);
         }
     };
-    let format = forced.unwrap_or_else(|| detect_for(input, text.as_bytes()));
-    if let Err(err) = validate_options(format, target, opts) {
+    let candidates: Vec<&'static dyn Format> = match forced {
+        Some(format) => vec![format],
+        None => {
+            let path = (input != "-").then(|| Path::new(input));
+            let head = &text.as_bytes()[..text.len().min(4096)];
+            let mut candidates = formats::detect_all(path, head);
+            if candidates.is_empty() {
+                candidates.push(formats::formats()[0]);
+            }
+            candidates
+        }
+    };
+    let best = candidates[0];
+    if let Err(err) = validate_options(best, target, opts) {
         return Err(usage_error(&err));
     }
-    let mut opts = *opts;
-    if opts.delim.is_none() && format.options().delim && has_extension(input, "tsv") {
-        opts.delim = Some(b'\t');
-    }
-    match format.parse(&text, &opts) {
-        Ok(doc) => {
-            for diagnostic in &doc.diagnostics {
-                eprintln!("dq: {diagnostic}");
+    let mut best_error = None;
+    for format in candidates {
+        let mut opts = *opts;
+        if opts.delim.is_none() && format.options().delim && has_extension(input, "tsv") {
+            opts.delim = Some(b'\t');
+        }
+        match format.parse(&text, &opts) {
+            Ok(doc) => {
+                for diagnostic in &doc.diagnostics {
+                    eprintln!("dq: {diagnostic}");
+                }
+                return Ok(Loaded {
+                    doc,
+                    format,
+                    raw: text,
+                });
             }
-            Ok(Loaded {
-                doc,
-                format,
-                raw: text,
-            })
-        }
-        Err(err) => {
-            eprintln!("dq: {label}: {err}");
-            Err(EXIT_PARSE)
+            Err(err) => {
+                if best_error.is_none() {
+                    best_error = Some(err);
+                }
+            }
         }
     }
+    let err = best_error.expect("at least one candidate was tried");
+    eprintln!("dq: {label}: {err}");
+    Err(EXIT_PARSE)
 }
 
 fn has_extension(input: &str, wanted: &str) -> bool {
@@ -191,12 +210,6 @@ fn label_for(input: &str) -> String {
     } else {
         input.to_string()
     }
-}
-
-fn detect_for(input: &str, bytes: &[u8]) -> &'static dyn Format {
-    let path = (input != "-").then(|| Path::new(input));
-    let head = &bytes[..bytes.len().min(4096)];
-    formats::detect(path, head).unwrap_or(formats::formats()[0])
 }
 
 fn resolve_format(name: Option<&str>) -> Result<Option<&'static dyn Format>, String> {

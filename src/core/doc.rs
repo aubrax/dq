@@ -219,8 +219,8 @@ impl TokKind {
         }
     }
 
-    /// The default token class for a tree node. Formats with richer
-    /// classification override [`crate::formats::Format::tok`].
+    /// The default token class for a tree node. A format with richer
+    /// classification can override `Format::tok` in its own module.
     pub fn from_node(doc: &Doc, id: NodeId) -> Self {
         match doc.node(id) {
             Some(Node::Root { .. } | Node::Map { .. } | Node::Seq { .. } | Node::Pair { .. }) => {

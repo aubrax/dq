@@ -277,14 +277,7 @@ pub fn is_markup_metadata(src: &Doc, id: NodeId) -> bool {
     )
 }
 
-/// The decoded text of a `Raw` token: XML CDATA markers are removed; other raw
-/// tokens (HTML raw text, TOML date-times) already hold text.
-pub fn raw_text(src: &Doc, span: Span) -> &str {
-    let text = src.slice(span);
-    text.strip_prefix("<![CDATA[")
-        .and_then(|rest| rest.strip_suffix("]]>"))
-        .unwrap_or(text)
-}
+pub use crate::core::traverse::raw_text;
 
 /// `a.b[2]` style path for error messages.
 pub fn path_string(path: &[String]) -> String {

@@ -16,7 +16,9 @@
 //! and a foreign tree is projected into the target's own shape per the table
 //! below, with the projection rules living in the format's own module.
 //! `dq convert` parses with the source format and calls the target's `render`;
-//! there is no target-name dispatch.
+//! there is no target-name dispatch. Detection is a ranked candidate list
+//! ([`detect_all`]): an extension match stays first, otherwise sniff matches
+//! are ordered strongest first, and the CLI tries them until one parses.
 //!
 //! # Conversion projections (`dq convert --to`)
 //!
@@ -203,29 +205,37 @@ fn by_extension(extension: &str) -> Option<&'static dyn Format> {
         .find(|format| format.extensions().contains(&wanted.as_str()))
 }
 
-/// Pick a format from the file extension, falling back to content sniffing.
-/// `None` means no format recognised the input.
-///
-/// Sniffing walks [`FORMATS`] in registration order (`json`, `xml`, `html`,
-/// `toml`, `yaml`, `csv`, `ini`) and keeps the first format with the highest
-/// confidence, so equal-confidence ties resolve by that order. In particular a
-/// `[table]` header followed by `key = value` lines matches both TOML and INI
-/// as `LIKELY`; TOML wins because it is registered earlier, and both parse
-/// `[s]\na = 1` successfully.
-pub fn detect(path: Option<&Path>, head: &[u8]) -> Option<&'static dyn Format> {
+/// Format candidates in preference order. An extension match is returned as
+/// the sole candidate, so a known extension stays authoritative. Otherwise
+/// formats that sniff the head are ordered strongest confidence first, with
+/// equal confidence kept in registration order (`json`, `xml`, `html`, `toml`,
+/// `yaml`, `csv`, `ini`). Sniffing is only a ranking, not a verdict: a TOML or
+/// INI `[table]` header is no longer JSON, and an ambiguous header such as
+/// `[s]\na=hello` ranks TOML before INI so the CLI can try INI when TOML
+/// fails to parse. `detect_all` returns only candidates with a positive sniff,
+/// so an empty list means no format recognised the input.
+pub fn detect_all(path: Option<&Path>, head: &[u8]) -> Vec<&'static dyn Format> {
     if let Some(extension) = path.and_then(Path::extension).and_then(|ext| ext.to_str())
         && let Some(format) = by_extension(extension)
     {
-        return Some(format);
+        return vec![format];
     }
-    let mut best: Option<(&'static dyn Format, u8)> = None;
-    for &format in FORMATS {
-        let score = format.sniff(head).confidence;
-        if score > 0 && best.is_none_or(|(_, previous)| score > previous) {
-            best = Some((format, score));
-        }
-    }
-    best.map(|(format, _)| format)
+    let mut scored: Vec<(&'static dyn Format, u8)> = FORMATS
+        .iter()
+        .copied()
+        .filter_map(|format| {
+            let score = format.sniff(head).confidence;
+            (score > 0).then_some((format, score))
+        })
+        .collect();
+    scored.sort_by(|left, right| right.1.cmp(&left.1));
+    scored.into_iter().map(|(format, _)| format).collect()
+}
+
+/// First candidate from [`detect_all`]; `None` when no format recognised the
+/// input. Callers that must try parse alternatives use [`detect_all`].
+pub fn detect(path: Option<&Path>, head: &[u8]) -> Option<&'static dyn Format> {
+    detect_all(path, head).into_iter().next()
 }
 
 #[cfg(test)]
@@ -398,9 +408,12 @@ mod tests {
             (b"{\"a\": 1}\n", "json"),
             // JSON array vs. TOML/INI table header and YAML sequence.
             (b"[1, 2]\n", "json"),
-            // TOML vs. INI and JSON array: a header plus `key =` lines is a
-            // tie between TOML and INI resolved by registration order.
+            // TOML vs. INI: a header plus `key =` lines is a tie between
+            // TOML and INI resolved by registration order.
             (b"[s]\na = 1\n", "toml"),
+            // TOML/INI headers are not JSON; INI is the only positive sniff.
+            (b"[table]\n", "ini"),
+            (b"[t]\n", "ini"),
             // INI only: TOML does not accept `key:`.
             (b"[s]\na: 1\n", "ini"),
             // XML vs. HTML: both sniff `[`-less tags weakly, XML is first.
@@ -415,5 +428,31 @@ mod tests {
             let got = detect(None, head).map(|format| format.name());
             assert_eq!(got, Some(*expected), "{:?}", String::from_utf8_lossy(head));
         }
+    }
+
+    #[test]
+    fn detect_all_orders_candidates_and_keeps_extension_first() {
+        let names = |path: Option<&Path>, head: &[u8]| -> Vec<&'static str> {
+            detect_all(path, head)
+                .into_iter()
+                .map(|format| format.name())
+                .collect()
+        };
+        assert_eq!(
+            names(Some(Path::new("doc.json")), b"[s]\na = 1\n"),
+            ["json"]
+        );
+        assert_eq!(
+            names(Some(Path::new("doc.unknown")), b"{\"a\": 1}"),
+            ["json"]
+        );
+        assert_eq!(names(None, b"[s]\na = 1\n"), ["toml", "ini"]);
+        assert_eq!(names(None, b"[s]\na=hello\n"), ["toml", "ini"]);
+        assert_eq!(names(None, b"[table]"), ["ini"]);
+        assert_eq!(names(None, b"[t]"), ["ini"]);
+        assert_eq!(names(None, b"[1]"), ["json", "ini"]);
+        assert_eq!(names(None, b"[\"k\"]"), ["json", "ini"]);
+        assert_eq!(names(None, b"[1, 2]"), ["json", "ini"]);
+        assert!(names(None, b"some words").is_empty());
     }
 }

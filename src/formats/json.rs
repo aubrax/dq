@@ -5,16 +5,14 @@
 //! trailing garbage) and records a span for every leaf. Duplicate object keys
 //! and document order are preserved.
 
-use crate::core::doc::{
-    Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind, format_float, scalar_text,
-};
+use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
-use crate::core::traverse::Roles;
 use crate::formats::lexer::MAX_DEPTH;
-use crate::formats::project::{self, Builder};
+use crate::formats::project::Builder;
 use crate::formats::{Format, ParseOpts, Sniff};
-use crate::render::{self, RenderOpts, Writer};
+use crate::render::RenderOpts;
+use crate::render::json::{render_node, unescape};
 
 /// The JSON format.
 #[derive(Clone, Copy, Debug, Default)]
@@ -66,274 +64,33 @@ fn sniff_json(head: &[u8]) -> Sniff {
     match rest[start] {
         // An object start is the strongest JSON signal.
         b'{' => Sniff::LIKELY,
-        b'[' => {
-            // `[header]` is a TOML/INI table, so `[` is only a strong JSON
-            // signal when the next non-space byte can start a JSON value or
-            // close an empty array.
-            let next = rest[start + 1..]
-                .iter()
-                .find(|&&byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
-            match next {
-                Some(b']' | b'{' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n') => Sniff::LIKELY,
-                _ => Sniff::WEAK,
-            }
-        }
+        // `[header]` is a TOML/INI table, so `[` is a JSON signal only when
+        // the following bytes actually look like a JSON array value. In
+        // particular `[table]` and `[t]` are not JSON.
+        b'[' if json_array_start(&rest[start + 1..]) => Sniff::LIKELY,
+        b'[' => Sniff::NONE,
         // Scalars are valid JSON, but text can start the same way.
         b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => Sniff::WEAK,
         _ => Sniff::NONE,
     }
 }
 
-/// Render one node of a JSON document. `Format::render` renders the root;
-/// queries print individual nodes with the same writer. Roles are derived from
-/// the whole tree, so a key keeps its `Key` colour even when printed alone.
-pub fn render_node(
-    doc: &Doc,
-    id: NodeId,
-    opts: &RenderOpts,
-    sink: &mut dyn Sink,
-) -> Result<(), RenderError> {
-    let roles = doc.roles();
-    let mut writer = Writer::new(sink, opts);
-    write_node(doc, id, roles, &mut writer, 0)
-}
-
-fn write_node(
-    doc: &Doc,
-    id: NodeId,
-    roles: &Roles,
-    writer: &mut Writer<'_>,
-    depth: usize,
-) -> Result<(), RenderError> {
-    if depth > MAX_DEPTH {
-        return Err(RenderError::new(format!(
-            "document nested too deeply (limit {MAX_DEPTH})"
-        )));
-    }
-    let node = doc
-        .node(id)
-        .ok_or_else(|| RenderError::new("node is outside the document"))?;
-    match node {
-        Node::Root { children } => {
-            // A root holding bare pairs (an INI document) is one mapping, so it
-            // projects as an object. Otherwise render the values in order.
-            if children
-                .iter()
-                .any(|&child| matches!(doc.node(child), Some(Node::Pair { .. })))
-            {
-                return write_members(
-                    doc,
-                    children,
-                    roles,
-                    writer,
-                    "root child is not a pair",
-                    depth,
-                );
-            }
-            // `.` at the root is the document content: prolog, doctype and
-            // comments are metadata, and a stream keeps one value per document.
-            for (index, &child) in crate::core::traverse::content(doc, id).iter().enumerate() {
-                if index > 0 {
-                    // A stream keeps one JSON value per document, even minified.
-                    writer.text("\n");
-                }
-                write_node(doc, child, roles, writer, depth)?;
-            }
-            Ok(())
-        }
-        Node::Seq { children } => {
-            writer.tok(TokKind::Punct, "[");
-            writer.enter();
-            let mut first = true;
-            for &child in children {
-                // A comment is not a value: it emits nothing and adds no comma.
-                if matches!(doc.node(child), Some(Node::Comment { .. })) {
-                    continue;
-                }
-                if first {
-                    first = false;
-                } else {
-                    writer.tok(TokKind::Punct, ",");
-                }
-                writer.nl();
-                write_node(doc, child, roles, writer, depth + 1)?;
-            }
-            writer.leave();
-            if !first {
-                writer.nl();
-            }
-            writer.tok(TokKind::Punct, "]");
-            Ok(())
-        }
-        Node::Map { children } => write_members(
-            doc,
-            children,
-            roles,
-            writer,
-            "map child is not a pair",
-            depth,
-        ),
-        Node::Scalar { kind, lit, .. } => {
-            if let Lit::Float(value) = lit
-                && !value.is_finite()
-            {
-                return Err(RenderError::new(format!(
-                    "non-finite float {} has no JSON representation",
-                    format_float(*value)
-                )));
-            }
-            let text = scalar_text(doc, id)?;
-            // A string is quoted; every other kind is already a JSON literal,
-            // and must not depend on a source span (an implicit YAML null has
-            // none).
-            if *kind == ScalarKind::Str {
-                writer.tok(TokKind::Str, &render::quote_str(&text));
-            } else {
-                writer.tok(scalar_token(*kind), &text);
-            }
-            Ok(())
-        }
-        Node::Raw { span, .. } => {
-            // The projection table: a raw token is a JSON string of its decoded
-            // text.
-            writer.tok(
-                TokKind::Str,
-                &render::quote_str(project::raw_text(doc, *span)),
-            );
-            Ok(())
-        }
-        Node::Comment { .. } => Ok(()),
-        Node::Pair { .. } => Err(RenderError::new("cannot render a bare pair")),
-        Node::Elem {
-            name,
-            attrs,
-            children,
-            ..
-        } => {
-            // The tree-to-JSON projection: `{"tag":…,"attrs":{…},"children":[…]}`.
-            // It is the contract query results use for element nodes and the
-            // projection later formats (HTML, XML) will reuse.
-            writer.tok(TokKind::Punct, "{");
-            writer.enter();
-            writer.nl();
-            writer.tok(TokKind::Key, "\"tag\"");
-            writer.tok(TokKind::Punct, ":");
-            writer.space();
-            write_node(doc, *name, roles, writer, depth + 1)?;
-            writer.tok(TokKind::Punct, ",");
-            writer.nl();
-            writer.tok(TokKind::Key, "\"attrs\"");
-            writer.tok(TokKind::Punct, ":");
-            writer.space();
-            writer.tok(TokKind::Punct, "{");
-            writer.enter();
-            let mut first = true;
-            for &attribute in attrs {
-                let Some(Node::Pair { key, value }) = doc.node(attribute) else {
-                    return Err(RenderError::new("attribute is not a pair"));
-                };
-                if first {
-                    first = false;
-                } else {
-                    writer.tok(TokKind::Punct, ",");
-                }
-                writer.nl();
-                writer.tok(
-                    roles.kind(*key).unwrap_or(TokKind::Str),
-                    &render::quote_str(&doc.leaf_text(*key).unwrap_or_default()),
-                );
-                writer.tok(TokKind::Punct, ":");
-                writer.space();
-                write_node(doc, *value, roles, writer, depth + 1)?;
-            }
-            writer.leave();
-            if !first {
-                writer.nl();
-            }
-            writer.tok(TokKind::Punct, "}");
-            writer.tok(TokKind::Punct, ",");
-            writer.nl();
-            writer.tok(TokKind::Key, "\"children\"");
-            writer.tok(TokKind::Punct, ":");
-            writer.space();
-            writer.tok(TokKind::Punct, "[");
-            writer.enter();
-            let mut first = true;
-            for &child in children {
-                // Comments emit nothing and must not create a separator.
-                if matches!(doc.node(child), Some(Node::Comment { .. })) {
-                    continue;
-                }
-                if first {
-                    first = false;
-                } else {
-                    writer.tok(TokKind::Punct, ",");
-                }
-                writer.nl();
-                write_node(doc, child, roles, writer, depth + 1)?;
-            }
-            writer.leave();
-            if !first {
-                writer.nl();
-            }
-            writer.tok(TokKind::Punct, "]");
-            writer.leave();
-            writer.nl();
-            writer.tok(TokKind::Punct, "}");
-            Ok(())
-        }
-    }
-}
-
-/// Write a `Pair` children list as a JSON object, skipping comments. Any other
-/// node kind is a structural error (`error` names the container).
-fn write_members(
-    doc: &Doc,
-    children: &[NodeId],
-    roles: &Roles,
-    writer: &mut Writer<'_>,
-    error: &'static str,
-    depth: usize,
-) -> Result<(), RenderError> {
-    writer.tok(TokKind::Punct, "{");
-    writer.enter();
-    let mut first = true;
-    for &child in children {
-        let Some(Node::Pair { key, value }) = doc.node(child) else {
-            if matches!(doc.node(child), Some(Node::Comment { .. })) {
-                continue;
-            }
-            return Err(RenderError::new(error));
-        };
-        if first {
-            first = false;
-        } else {
-            writer.tok(TokKind::Punct, ",");
-        }
-        writer.nl();
-        writer.tok(
-            roles.kind(*key).unwrap_or(TokKind::Str),
-            &render::quote_str(&doc.leaf_text(*key).unwrap_or_default()),
-        );
-        writer.tok(TokKind::Punct, ":");
-        writer.space();
-        write_node(doc, *value, roles, writer, depth + 1)?;
-    }
-    writer.leave();
-    if !first {
-        writer.nl();
-    }
-    writer.tok(TokKind::Punct, "}");
-    Ok(())
-}
-
-fn scalar_token(kind: ScalarKind) -> TokKind {
-    match kind {
-        ScalarKind::Str => TokKind::Str,
-        ScalarKind::Int | ScalarKind::Float => TokKind::Num,
-        ScalarKind::Bool => TokKind::Bool,
-        ScalarKind::Null => TokKind::Null,
-        ScalarKind::Raw => TokKind::Raw,
+/// True when the bytes after `[` start a JSON array value (or close an empty
+/// array). TOML/INI headers such as `[table]` and `[t]` fail this check.
+fn json_array_start(bytes: &[u8]) -> bool {
+    let Some(offset) = bytes
+        .iter()
+        .position(|&byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+    else {
+        return false;
+    };
+    let rest = &bytes[offset..];
+    match rest[0] {
+        b']' | b'{' | b'"' | b'-' | b'0'..=b'9' => true,
+        b't' => rest.starts_with(b"true"),
+        b'f' => rest.starts_with(b"false"),
+        b'n' => rest.starts_with(b"null"),
+        _ => false,
     }
 }
 
@@ -365,7 +122,7 @@ fn parse_value(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<Nod
         Some(b'[') => parse_array(lexer, doc, depth),
         Some(b'"') => {
             let span = lexer.lex_string()?;
-            let decoded = render::unescape(&lexer.src[span.start as usize..span.end as usize]);
+            let decoded = unescape(&lexer.src[span.start as usize..span.end as usize]);
             Ok(doc.push(Node::Scalar {
                 kind: ScalarKind::Str,
                 span,
@@ -441,7 +198,7 @@ fn parse_object(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<No
             return Err(lexer.err_here("expected a string key"));
         }
         let key = lexer.lex_string()?;
-        let decoded = render::unescape(&lexer.src[key.start as usize..key.end as usize]);
+        let decoded = unescape(&lexer.src[key.start as usize..key.end as usize]);
         let key = doc.push(Node::Scalar {
             kind: ScalarKind::Str,
             span: key,
@@ -950,5 +707,40 @@ mod tests {
         )
         .expect("lit projects without a span");
         assert_eq!(sink.into_string(), "0.0");
+    }
+
+    #[test]
+    fn sniff_rejects_table_headers_but_accepts_json_arrays() {
+        for head in [
+            b"[t]".as_slice(),
+            b"[table]",
+            b"[table]\na = 1\n",
+            b"[s]\na = 1\n",
+        ] {
+            assert_eq!(
+                Json.sniff(head),
+                Sniff::NONE,
+                "{:?}",
+                String::from_utf8_lossy(head)
+            );
+        }
+        for head in [
+            b"[]".as_slice(),
+            b"[1]",
+            b"[1, 2]",
+            b"[\"k\"]",
+            b"[-1]",
+            b"[true]",
+            b"[false]",
+            b"[null]",
+            b" [ { } ]",
+        ] {
+            assert_eq!(
+                Json.sniff(head),
+                Sniff::LIKELY,
+                "{:?}",
+                String::from_utf8_lossy(head)
+            );
+        }
     }
 }

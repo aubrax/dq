@@ -157,6 +157,7 @@ fn help_and_version_exit_zero() {
     let help = run(&["--help"]);
     assert_eq!(code(&help), 0);
     assert!(stdout(&help).contains("dq query"));
+    assert!(stdout(&help).contains("@\"attr\""));
     assert!(stderr(&help).is_empty());
 
     let version = run(&["--version"]);
@@ -337,4 +338,46 @@ fn quoted_attribute_names_in_queries() {
     let map = run_with_stdin(&["query", "--from", "json", r#"@"a b""#], br#"{"a b":1}"#);
     assert_eq!(code(&map), 0, "{}", stderr(&map));
     assert_eq!(stdout(&map), "\"a b\"\n");
+}
+
+#[test]
+fn table_headers_and_sniff_fallbacks_resolve_without_misdetection() {
+    let cases: &[(&[u8], &str)] = &[
+        // TOML/INI headers are not JSON; INI parses a bare header.
+        (b"[t]\n", "[t]\n"),
+        (b"[table]\n", "[table]\n"),
+        // `[1]` and `["k"]` are also valid JSON arrays and stay JSON.
+        (b"[1]\n", "[\n  1\n]\n"),
+        (b"[\"k\"]\n", "[\n  \"k\"\n]\n"),
+        // TOML parses first; an ambiguous header falls back to INI.
+        (b"[s]\na=1\n", "[s]\na = 1\n"),
+        (b"[s]\na=hello\n", "[s]\na = hello\n"),
+        (b"[1, 2]\n", "[\n  1,\n  2\n]\n"),
+    ];
+    for (input, expected) in cases {
+        let output = run_with_stdin(&["fmt"], input);
+        assert_eq!(
+            code(&output),
+            0,
+            "{:?}: {}",
+            String::from_utf8_lossy(input),
+            stderr(&output)
+        );
+        assert_eq!(
+            stdout(&output),
+            *expected,
+            "{:?}",
+            String::from_utf8_lossy(input)
+        );
+    }
+}
+
+#[test]
+fn unknown_extension_sniffs_and_falls_back_between_candidates() {
+    let path = std::env::temp_dir().join(format!("dq-unknown-ext-{}.data", std::process::id()));
+    fs::write(&path, "[s]\na=hello\n").expect("write temp file");
+    let output = run(&["fmt", path.to_str().expect("UTF-8 path")]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert_eq!(stdout(&output), "[s]\na = hello\n");
 }

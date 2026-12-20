@@ -43,7 +43,7 @@ use crate::core::sink::Sink;
 use crate::formats::lexer::MAX_DEPTH;
 use crate::formats::project::{self, Builder as ProjectBuilder};
 use crate::formats::{Format, ParseOpts, Sniff};
-use crate::render::{RenderOpts, Style};
+use crate::render::{MAX_INDENT, RenderOpts, Style};
 
 /// Arrays wider than this in pretty mode are broken one item per line.
 const INLINE_WIDTH: usize = 80;
@@ -1707,7 +1707,7 @@ struct Out<'a> {
 impl<'a> Out<'a> {
     fn new(sink: &'a mut dyn Sink, opts: &RenderOpts) -> Self {
         let (pretty, indent) = match opts.style {
-            Style::Pretty { indent } => (true, indent),
+            Style::Pretty { indent } => (true, indent.min(MAX_INDENT)),
             Style::Minify => (false, 0),
         };
         Self {
@@ -1746,7 +1746,8 @@ impl<'a> Out<'a> {
 
     fn indent_now(&mut self) {
         if self.pretty {
-            self.sink.spaces(self.depth * self.indent);
+            self.sink
+                .spaces(self.depth.checked_mul(self.indent).unwrap_or(0));
         }
     }
 
@@ -2482,5 +2483,17 @@ name = "beta"
         assert_eq!(Toml.sniff(b"title = \"x\"\n"), Sniff::WEAK);
         assert_eq!(Toml.sniff(b"# c\nname = 1\n"), Sniff::WEAK);
         assert_eq!(Toml.sniff(b"{\"a\": 1}"), Sniff::NONE);
+    }
+
+    #[test]
+    fn huge_indent_is_clamped_without_overflow() {
+        let doc = parse("a = [\n  1, # c\n]\n");
+        let huge = render(&doc, Style::Pretty { indent: usize::MAX });
+        let clamped = render(&doc, Style::Pretty { indent: MAX_INDENT });
+        assert_eq!(huge, clamped);
+        assert!(
+            clamped.contains(&format!("\n{}1,", " ".repeat(MAX_INDENT))),
+            "{clamped:?}"
+        );
     }
 }

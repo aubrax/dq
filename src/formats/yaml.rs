@@ -35,7 +35,7 @@ use crate::core::sink::Sink;
 use crate::formats::lexer::{MAX_DEPTH, split_lines};
 use crate::formats::project::Builder;
 use crate::formats::{Format, ParseOpts, Sniff};
-use crate::render::{RenderOpts, Style};
+use crate::render::{MAX_INDENT, RenderOpts, Style};
 
 /// The YAML format.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1651,7 +1651,7 @@ struct Out<'a> {
 impl<'a> Out<'a> {
     fn new(sink: &'a mut dyn Sink, opts: &RenderOpts) -> Self {
         let (pretty, step) = match opts.style {
-            Style::Pretty { indent } => (true, indent),
+            Style::Pretty { indent } => (true, indent.min(MAX_INDENT)),
             Style::Minify => (false, 0),
         };
         Self {
@@ -1677,7 +1677,8 @@ impl<'a> Out<'a> {
             self.sink.text("\n");
         }
         self.wrote = true;
-        self.sink.spaces(self.depth * self.step);
+        self.sink
+            .spaces(self.depth.checked_mul(self.step).unwrap_or(0));
     }
 
     fn blank_line(&mut self) {
@@ -2582,5 +2583,17 @@ strip: |-
         let err = parse_result("a: x\0y\n").expect_err("NUL should be rejected");
         assert!(err.msg.contains("NUL"), "{err}");
         assert_eq!((err.line, err.col), (1, 5), "{err}");
+    }
+
+    #[test]
+    fn huge_indent_is_clamped_without_overflow() {
+        let doc = parse("a:\n  b: 1\n");
+        let huge = render(&doc, Style::Pretty { indent: usize::MAX });
+        let clamped = render(&doc, Style::Pretty { indent: MAX_INDENT });
+        assert_eq!(huge, clamped);
+        assert!(
+            clamped.contains(&format!("\n{}b: 1", " ".repeat(MAX_INDENT))),
+            "{clamped:?}"
+        );
     }
 }

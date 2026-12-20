@@ -1,8 +1,12 @@
-//! Output helpers shared by every format: style selection, JSON string
-//! quoting and an indentation-aware writer on top of a sink.
+//! Output helpers shared by every format: style selection, an
+//! indentation-aware writer on top of a sink, and the shared JSON string
+//! escaping/unescaping re-exported from [`json`].
 
 pub mod ansi;
+pub mod json;
 pub mod theme;
+
+pub use json::{escape_str, quote_str, unescape};
 
 use crate::core::doc::TokKind;
 use crate::core::sink::Sink;
@@ -36,102 +40,6 @@ impl Default for RenderOpts {
             root: "root".to_string(),
         }
     }
-}
-
-/// Escape `s` as the body of a JSON string (no surrounding quotes).
-pub fn escape_str(s: &str, out: &mut String) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let value = c as u32;
-                out.push_str("\\u00");
-                out.push(HEX[(value >> 4) as usize] as char);
-                out.push(HEX[(value & 0xf) as usize] as char);
-            }
-            c => out.push(c),
-        }
-    }
-}
-
-/// Quote `s` as a JSON string, escaping it.
-pub fn quote_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    escape_str(s, &mut out);
-    out.push('"');
-    out
-}
-
-/// Decode a quoted JSON/jq string body (backslash escapes, `\u` including
-/// surrogate pairs). Validated callers only; unreadable escapes become U+FFFD.
-pub fn unescape(text: &str) -> String {
-    let body = text
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(text);
-    let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('b') => out.push('\u{0008}'),
-            Some('f') => out.push('\u{000c}'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some('u') => push_unicode(&mut out, &mut chars),
-            Some(other) => out.push(other),
-            None => break,
-        }
-    }
-    out
-}
-
-fn push_unicode(out: &mut String, chars: &mut std::str::Chars<'_>) {
-    let Some(mut code) = read_hex4(chars) else {
-        out.push('\u{fffd}');
-        return;
-    };
-    if (0xd800..0xdc00).contains(&code) {
-        // A high surrogate is only valid as the first half of a pair.
-        if chars.next() != Some('\\') || chars.next() != Some('u') {
-            out.push('\u{fffd}');
-            return;
-        }
-        let Some(low) = read_hex4(chars) else {
-            out.push('\u{fffd}');
-            return;
-        };
-        if (0xdc00..0xe000).contains(&low) {
-            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-        } else {
-            out.push('\u{fffd}');
-            return;
-        }
-    }
-    match char::from_u32(code) {
-        Some(ch) => out.push(ch),
-        None => out.push('\u{fffd}'),
-    }
-}
-
-fn read_hex4(chars: &mut std::str::Chars<'_>) -> Option<u32> {
-    let mut code = 0_u32;
-    for _ in 0..4 {
-        code = code * 16 + chars.next()?.to_digit(16)?;
-    }
-    Some(code)
 }
 
 /// Indentation-aware writer. Pretty mode emits newlines and indentation;
