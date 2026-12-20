@@ -886,3 +886,399 @@ fn markup_self_conversion_keeps_rawtext_and_cdata_verbatim() {
         assert_eq!(stdout(&hop1), stdout(&hop2), "{format} did not settle");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Correctness blockers: YAML escapes and quoting, canonical scalars, control
+// characters, query integer precision, markup void keys/comments, Raw tokens.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn yaml_hex_escapes_reject_non_ascii_without_panicking() {
+    for input in [
+        "a: \"\\x€€\"\n",
+        "a: \"\\u€€\"\n",
+        "a: \"\\U€€\"\n",
+        "a: \"\\x1\"\n",
+        "a: \"\\u123\"\n",
+        "a: \"\\U1234567\"\n",
+        "a: \"\\xzz\"\n",
+    ] {
+        let output = run_with_stdin(&["fmt", "--from", "yaml"], input.as_bytes());
+        assert_no_abort(&output, &format!("{input:?}"));
+        assert_eq!(code(&output), 2, "{input:?}: {}", stderr(&output));
+        let err = stderr(&output);
+        assert!(err.contains("1:"), "{input:?}: {err:?}");
+        assert!(
+            err.contains("hexadecimal") || err.contains("escape"),
+            "{input:?}: {err:?}"
+        );
+    }
+    let valid = run_with_stdin(
+        &["query", "--from", "yaml", "-r", ".a"],
+        b"a: \"\\x41\\u0042\\U00000043\"\n",
+    );
+    assert_eq!(code(&valid), 0, "{}", stderr(&valid));
+    assert_eq!(stdout(&valid), "ABC\n");
+}
+
+#[test]
+fn convert_scalar_matrix_reparses_in_every_target() {
+    let sources: &[(&str, &str)] = &[
+        ("json", r#"{"s":"str","i":31,"f":2.5,"b":true,"n":null}"#),
+        ("yaml", "s: str\ni: 0x1f\nf: 2.5\nb: True\nn: ~\n"),
+        ("yaml", "i: 0x1f\nf: .inf\ng: -.inf\nh: .nan\nb: True\n"),
+        ("toml", "s = \"str\"\ni = 0x1f\nf = 2.5\nb = true\n"),
+        ("toml", "i = 0x1f\nf = inf\ng = -inf\nh = nan\nb = true\n"),
+    ];
+    for (source, data) in sources {
+        let has_null = data.contains("null") || data.contains("~");
+        let nonfinite = data.contains(".inf")
+            || data.contains(".nan")
+            || data.contains("inf")
+            || data.contains("nan");
+        for target in ["json", "yaml", "toml"] {
+            let output = run_with_stdin(
+                &["convert", "--from", source, "--to", target, "--minify", "-"],
+                data.as_bytes(),
+            );
+            let expected_error = (target == "toml" && has_null) || (target == "json" && nonfinite);
+            if expected_error {
+                assert_eq!(
+                    code(&output),
+                    2,
+                    "{source}->{target} {data:?}: {}",
+                    stderr(&output)
+                );
+                continue;
+            }
+            assert_eq!(
+                code(&output),
+                0,
+                "{source}->{target} {data:?}: {}",
+                stderr(&output)
+            );
+            let reparsed = run_with_stdin(&["fmt", "--from", target, "--minify"], &output.stdout);
+            assert_eq!(
+                code(&reparsed),
+                0,
+                "{source}->{target} output does not reparse: {:?}: {}",
+                String::from_utf8_lossy(&output.stdout),
+                stderr(&reparsed)
+            );
+        }
+    }
+
+    let yaml_to_toml = run_with_stdin(
+        &["convert", "--from", "yaml", "--to", "toml", "--minify", "-"],
+        b"a: True\nb: 0x1f\nc: .inf\nd: .nan\n",
+    );
+    assert_eq!(code(&yaml_to_toml), 0, "{}", stderr(&yaml_to_toml));
+    assert_eq!(stdout(&yaml_to_toml), "a=true\nb=31\nc=inf\nd=nan\n");
+
+    let toml_to_yaml = run_with_stdin(
+        &["convert", "--from", "toml", "--to", "yaml", "--minify", "-"],
+        b"a = true\nb = 0x1f\nc = inf\nd = nan\n",
+    );
+    assert_eq!(code(&toml_to_yaml), 0, "{}", stderr(&toml_to_yaml));
+    assert_eq!(
+        stdout(&toml_to_yaml),
+        "{a: true, b: 31, c: .inf, d: .nan}\n"
+    );
+}
+
+#[test]
+fn yaml_renderer_escapes_carriage_return_and_controls() {
+    let cases = [
+        (r#"{"a":"x\ry"}"#, r#"{"a":"x\ry"}"#),
+        (r#"{"a":"x\u0000y"}"#, r#"{"a":"x\u0000y"}"#),
+        (r#"{"a":"x\u001fy"}"#, r#"{"a":"x\u001fy"}"#),
+    ];
+    for (input, expected_json) in cases {
+        let yaml = run_with_stdin(
+            &["convert", "--from", "json", "--to", "yaml", "--minify", "-"],
+            input.as_bytes(),
+        );
+        assert_eq!(code(&yaml), 0, "{input}: {}", stderr(&yaml));
+        let yaml_text = stdout(&yaml);
+        assert!(
+            !yaml_text.contains('\r') && !yaml_text.contains('\0') && !yaml_text.contains('\u{1f}'),
+            "{input}: raw control leaked: {yaml_text:?}"
+        );
+        let formatted =
+            run_with_stdin(&["fmt", "--from", "yaml", "--minify"], yaml_text.as_bytes());
+        assert_eq!(
+            code(&formatted),
+            0,
+            "{input} -> {yaml_text:?}: {}",
+            stderr(&formatted)
+        );
+        let json = run_with_stdin(
+            &["convert", "--from", "yaml", "--to", "json", "--minify", "-"],
+            yaml_text.as_bytes(),
+        );
+        assert_eq!(code(&json), 0, "{input}: {}", stderr(&json));
+        assert_eq!(
+            stdout(&json),
+            format!("{expected_json}\n"),
+            "{input} did not round-trip"
+        );
+    }
+}
+
+#[test]
+fn yaml_quotes_document_end_and_merge_keys_round_trip() {
+    for input in [r#"{"a":"...","<<":"v"}"#, r#"{"<<x":"v"}"#] {
+        let yaml = run_with_stdin(
+            &["convert", "--from", "json", "--to", "yaml", "--minify", "-"],
+            input.as_bytes(),
+        );
+        assert_eq!(code(&yaml), 0, "{input}: {}", stderr(&yaml));
+        let yaml_text = stdout(&yaml);
+        if input.contains("...") {
+            assert!(yaml_text.contains("\"...\""), "{yaml_text}");
+            assert!(yaml_text.contains("\"<<\""), "{yaml_text}");
+        } else {
+            assert!(yaml_text.contains("\"<<x\""), "{yaml_text}");
+        }
+        let json = run_with_stdin(
+            &["convert", "--from", "yaml", "--to", "json", "--minify", "-"],
+            yaml_text.as_bytes(),
+        );
+        assert_eq!(code(&json), 0, "{input}: {}", stderr(&json));
+        assert_eq!(stdout(&json), format!("{input}\n"), "{input}");
+    }
+
+    let quoted = run_with_stdin(&["fmt", "--from", "yaml", "--minify"], b"\"<<\": v\n");
+    assert_eq!(code(&quoted), 0, "{}", stderr(&quoted));
+    assert_eq!(stdout(&quoted), "{\"<<\": v}\n");
+
+    let plain = run_with_stdin(&["fmt", "--from", "yaml"], b"<<: v\n");
+    assert_eq!(code(&plain), 2, "{}", stderr(&plain));
+    assert!(stderr(&plain).contains("merge keys"), "{}", stderr(&plain));
+}
+
+#[test]
+fn query_compares_i64_exactly_and_parsers_reject_overflow() {
+    let data = "[9007199254740992,9007199254740993]";
+    let high = run_with_stdin(
+        &["query", "--from", "json", ".[] [. == 9007199254740993]"],
+        data.as_bytes(),
+    );
+    assert_eq!(code(&high), 0, "{}", stderr(&high));
+    assert_eq!(stdout(&high), "9007199254740993\n");
+
+    let low = run_with_stdin(
+        &["query", "--from", "json", ".[] [. == 9007199254740992]"],
+        data.as_bytes(),
+    );
+    assert_eq!(code(&low), 0, "{}", stderr(&low));
+    assert_eq!(stdout(&low), "9007199254740992\n");
+
+    let none = run_with_stdin(
+        &["query", "--from", "json", ".[] [. == 9007199254740993]"],
+        b"[9007199254740992]",
+    );
+    assert_eq!(code(&none), 3, "{}", stderr(&none));
+
+    let bad = run_with_stdin(
+        &["query", "--from", "json", ".[.a == 9223372036854775808]"],
+        br#"{"a":1}"#,
+    );
+    assert_eq!(code(&bad), 1, "{}", stderr(&bad));
+    assert!(
+        stderr(&bad).contains("range") || stderr(&bad).contains("column"),
+        "{}",
+        stderr(&bad)
+    );
+
+    let extremes = [
+        (
+            "json",
+            r#"{"min":-9223372036854775808,"max":9223372036854775807}"#,
+        ),
+        (
+            "yaml",
+            "min: -9223372036854775808\nmax: 9223372036854775807\n",
+        ),
+        (
+            "toml",
+            "min = -9223372036854775808\nmax = 9223372036854775807\n",
+        ),
+    ];
+    for (format, data) in extremes {
+        let check = run_with_stdin(&["fmt", "--from", format, "--minify"], data.as_bytes());
+        assert_eq!(code(&check), 0, "{format}: {}", stderr(&check));
+        let min = run_with_stdin(&["query", "--from", format, "-r", ".min"], data.as_bytes());
+        assert_eq!(code(&min), 0, "{format}: {}", stderr(&min));
+        assert_eq!(stdout(&min), "-9223372036854775808\n", "{format} min");
+        let max = run_with_stdin(&["query", "--from", format, "-r", ".max"], data.as_bytes());
+        assert_eq!(code(&max), 0, "{format}: {}", stderr(&max));
+        assert_eq!(stdout(&max), "9223372036854775807\n", "{format} max");
+    }
+
+    for (format, data) in [
+        ("json", r#"{"a":9223372036854775808}"#),
+        ("yaml", "a: 9223372036854775808\n"),
+        ("toml", "a = 9223372036854775808\n"),
+    ] {
+        let output = run_with_stdin(&["fmt", "--from", format], data.as_bytes());
+        assert_eq!(code(&output), 2, "{format}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("1:"),
+            "{format}: {}",
+            stderr(&output)
+        );
+    }
+
+    for op in ["==", "!=", "<", "<=", ">", ">="] {
+        let expr = format!(".[.a {op} 1]");
+        let output = run_with_stdin(&["query", "--from", "yaml", expr.as_str()], b"a: .nan\n");
+        assert_eq!(code(&output), 3, "{expr}: {}", stderr(&output));
+    }
+
+    let high_float = run_with_stdin(
+        &["query", "--from", "json", ".[] [. > 9223372036854775807]"],
+        b"[1e300]",
+    );
+    assert_eq!(code(&high_float), 0, "{}", stderr(&high_float));
+    assert_eq!(stdout(&high_float), "1e300\n");
+    let low_float = run_with_stdin(
+        &["query", "--from", "json", ".[] [. < -9223372036854775808]"],
+        b"[-1e300]",
+    );
+    assert_eq!(code(&low_float), 0, "{}", stderr(&low_float));
+    assert_eq!(stdout(&low_float), "-1e300\n");
+}
+
+#[test]
+fn convert_void_keys_with_children_become_entry() {
+    let map_key = run_with_stdin(
+        &["convert", "--from", "json", "--to", "html", "--minify", "-"],
+        br#"{"br":{"a":1}}"#,
+    );
+    assert_eq!(code(&map_key), 0, "{}", stderr(&map_key));
+    let text = stdout(&map_key);
+    assert!(
+        text.contains("<entry name=\"br\"><a>1</a></entry>"),
+        "{text}"
+    );
+    assert!(!text.contains("<br>"), "{text}");
+
+    let projected = run_with_stdin(
+        &["convert", "--from", "json", "--to", "html", "--minify", "-"],
+        br#"{"tag":"br","attrs":{},"children":[{"tag":"a","attrs":{},"children":["1"]}]}"#,
+    );
+    assert_eq!(code(&projected), 0, "{}", stderr(&projected));
+    let text = stdout(&projected);
+    assert!(text.contains("<entry name=\"br\">"), "{text}");
+    assert!(text.contains("<a>1</a>"), "{text}");
+    assert!(!text.contains("<br>"), "{text}");
+
+    let empty = run_with_stdin(
+        &["convert", "--from", "json", "--to", "html", "--minify", "-"],
+        br#"{"tag":"br","attrs":{},"children":[]}"#,
+    );
+    assert_eq!(code(&empty), 0, "{}", stderr(&empty));
+    assert!(stdout(&empty).contains("<br>"), "{}", stdout(&empty));
+
+    for output in [&map_key, &projected] {
+        let reparsed = run_with_stdin(&["fmt", "--from", "html", "--minify"], &output.stdout);
+        assert_eq!(code(&reparsed), 0, "{}", stderr(&reparsed));
+    }
+}
+
+#[test]
+fn convert_keeps_root_comments_for_markup_targets() {
+    let comment = b"<!-- top --><doc><a>1</a></doc>";
+    for target in ["xml", "html"] {
+        let output = run_with_stdin(
+            &["convert", "--from", "xml", "--to", target, "--minify", "-"],
+            comment,
+        );
+        assert_eq!(code(&output), 0, "{target}: {}", stderr(&output));
+        let text = stdout(&output);
+        assert!(
+            text.contains("<!-- top -->"),
+            "{target}: comment dropped: {text}"
+        );
+        let reparsed = run_with_stdin(&["fmt", "--from", target, "--minify"], text.as_bytes());
+        assert_eq!(
+            code(&reparsed),
+            0,
+            "{target}: output does not reparse: {}: {text}",
+            stderr(&reparsed)
+        );
+    }
+
+    let yaml = run_with_stdin(
+        &["convert", "--from", "yaml", "--to", "xml", "--minify", "-"],
+        b"# top\na: 1\n",
+    );
+    assert_eq!(code(&yaml), 0, "{}", stderr(&yaml));
+    let text = stdout(&yaml);
+    assert!(text.contains("<!--") && text.contains("top"), "{text}");
+    let reparsed = run_with_stdin(&["fmt", "--from", "xml", "--minify"], text.as_bytes());
+    assert_eq!(
+        code(&reparsed),
+        0,
+        "yaml comment XML does not reparse: {}: {text}",
+        stderr(&reparsed)
+    );
+}
+
+#[test]
+fn convert_projects_raw_tokens_across_formats_as_escaped_text() {
+    let html_to_xml = run_with_stdin(
+        &["convert", "--from", "html", "--to", "xml", "--minify", "-"],
+        b"<script>if (a < b)</script>",
+    );
+    assert_eq!(code(&html_to_xml), 0, "{}", stderr(&html_to_xml));
+    let xml = stdout(&html_to_xml);
+    assert!(xml.contains("&lt;"), "{xml}");
+    assert!(!xml.contains("if (a < b)"), "{xml}");
+    let reparsed = run_with_stdin(&["fmt", "--from", "xml", "--minify"], xml.as_bytes());
+    assert_eq!(
+        code(&reparsed),
+        0,
+        "XML does not reparse: {}: {xml}",
+        stderr(&reparsed)
+    );
+
+    let xml_to_html = run_with_stdin(
+        &["convert", "--from", "xml", "--to", "html", "--minify", "-"],
+        b"<root><data><![CDATA[x < y && z]]></data></root>",
+    );
+    assert_eq!(code(&xml_to_html), 0, "{}", stderr(&xml_to_html));
+    let html = stdout(&xml_to_html);
+    assert!(html.contains("x &lt; y &amp;&amp; z"), "{html}");
+    assert!(!html.contains("<![CDATA["), "{html}");
+    assert!(!html.contains("<!--"), "{html}");
+    let reparsed = run_with_stdin(&["fmt", "--from", "html", "--minify"], html.as_bytes());
+    assert_eq!(
+        code(&reparsed),
+        0,
+        "HTML does not reparse: {}: {html}",
+        stderr(&reparsed)
+    );
+
+    let same_html = run_with_stdin(
+        &["convert", "--from", "html", "--to", "html", "--minify", "-"],
+        b"<script>if (a < b) {}</script>",
+    );
+    assert_eq!(code(&same_html), 0, "{}", stderr(&same_html));
+    assert!(
+        stdout(&same_html).contains("<script>if (a < b) {}</script>"),
+        "{}",
+        stdout(&same_html)
+    );
+    let same_xml = run_with_stdin(
+        &["convert", "--from", "xml", "--to", "xml", "--minify", "-"],
+        b"<root><data><![CDATA[x < y && z]]></data></root>",
+    );
+    assert_eq!(code(&same_xml), 0, "{}", stderr(&same_xml));
+    assert!(
+        stdout(&same_xml).contains("<![CDATA[x < y && z]]>"),
+        "{}",
+        stdout(&same_xml)
+    );
+}

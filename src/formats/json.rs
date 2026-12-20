@@ -483,10 +483,12 @@ fn parse_number(lexer: &mut Lexer<'_>, doc: &mut Doc) -> Result<NodeId, ParseErr
         ScalarKind::Int
     };
     let lit = match kind {
-        ScalarKind::Int => text.parse::<i64>().map_or_else(
-            |_| Lit::Float(text.parse::<f64>().unwrap_or(f64::NAN)),
-            Lit::Int,
-        ),
+        ScalarKind::Int => match text.parse::<i64>() {
+            Ok(value) => Lit::Int(value),
+            Err(_) => {
+                return Err(lexer.err_at(span.start as usize, "integer is out of range"));
+            }
+        },
         _ => Lit::Float(text.parse::<f64>().unwrap_or(f64::NAN)),
     };
     Ok(doc.push(Node::Scalar { kind, span, lit }))

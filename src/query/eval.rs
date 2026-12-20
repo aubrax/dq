@@ -261,8 +261,12 @@ fn compare(doc: &Doc, id: NodeId, condition: &Condition) -> Result<bool, QueryEr
         ));
     }
     Ok(match (left, &condition.lit) {
-        (Operand::Int(left), Lit::Num(right)) => ordered(condition.op, left as f64, *right),
-        (Operand::Float(left), Lit::Num(right)) => ordered(condition.op, left, *right),
+        (Operand::Int(left), Lit::Int(right)) => ordered(condition.op, left, *right),
+        (Operand::Float(left), Lit::Float(right)) => float_ordered(condition.op, left, *right),
+        (Operand::Int(left), Lit::Float(right)) => int_float_ordered(condition.op, left, *right),
+        (Operand::Float(left), Lit::Int(right)) => {
+            int_float_ordered_reversed(condition.op, *right, left)
+        }
         (Operand::Text(left), Lit::Str(right)) => {
             ordered(condition.op, left.as_ref(), right.as_str())
         }
@@ -283,6 +287,67 @@ fn ordered<T: PartialOrd>(op: Op, left: T, right: T) -> bool {
         Op::Le => left <= right,
         Op::Gt => left > right,
         Op::Ge => left >= right,
+    }
+}
+
+fn ordered_by(op: Op, ordering: std::cmp::Ordering) -> bool {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    match op {
+        Op::Eq => ordering == Equal,
+        Op::Ne => ordering != Equal,
+        Op::Lt => ordering == Less,
+        Op::Le => ordering != Greater,
+        Op::Gt => ordering == Greater,
+        Op::Ge => ordering != Less,
+    }
+}
+
+/// Float/float comparison: NaN satisfies no operator, including `!=`.
+fn float_ordered(op: Op, left: f64, right: f64) -> bool {
+    if left.is_nan() || right.is_nan() {
+        return false;
+    }
+    left.partial_cmp(&right)
+        .is_some_and(|ordering| ordered_by(op, ordering))
+}
+
+/// Exact integer/float comparison. Out-of-range floats are decided by
+/// magnitude, and NaN satisfies no operator.
+fn int_float_ordered(op: Op, int: i64, float: f64) -> bool {
+    int_float_cmp(int, float).is_some_and(|ordering| ordered_by(op, ordering))
+}
+
+fn int_float_ordered_reversed(op: Op, int: i64, float: f64) -> bool {
+    int_float_cmp(int, float).is_some_and(|ordering| ordered_by(op, ordering.reverse()))
+}
+
+fn int_float_cmp(int: i64, float: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if float.is_nan() {
+        return None;
+    }
+    // 2^63 is the first f64 above every i64, and -2^63 is exactly i64::MIN.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if float >= LIMIT {
+        return Some(Ordering::Less);
+    }
+    if float < -LIMIT {
+        return Some(Ordering::Greater);
+    }
+    let truncated = float.trunc();
+    let base = truncated as i64;
+    match int.cmp(&base) {
+        Ordering::Equal => {
+            let fraction = float - truncated;
+            if fraction > 0.0 {
+                Some(Ordering::Less)
+            } else if fraction < 0.0 {
+                Some(Ordering::Greater)
+            } else {
+                Some(Ordering::Equal)
+            }
+        }
+        ordering => Some(ordering),
     }
 }
 

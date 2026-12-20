@@ -18,11 +18,17 @@
 //! | `Pair` | member | entry | entry | key becomes the element name | as xml | field when inside a row `Map` | key/value entry |
 //! | `Scalar` | literal by `Lit` | literal by `Lit` | literal by `Lit` | text content | text content | cell text | value |
 //! | `Elem` | `{"tag":…,"attrs":{…},"children":[…]}` | same shape as JSON | error | renders as itself | renders as itself (void-aware) | error | error |
-//! | `Raw` | JSON string of its text | YAML string | date/time only; other raw tokens error | text content | text content | cell text | value |
+//! | `Raw` | decoded text as a JSON string | decoded text as a YAML string | date/time source only; other raw tokens error | decoded text as escaped text; verbatim only xml→xml | decoded text as escaped text; verbatim only html→html | decoded text as cell text | decoded text as value |
 //! | `Comment` | dropped | kept between block items | error | kept | kept | error | kept |
 //!
 //! A target that genuinely cannot express a node returns a `RenderError`
 //! (exit 2) naming the node kind and its `a.b[2]` key path.
+//!
+//! `Raw` text is emitted verbatim only when the source and target formats are
+//! the same. Across formats the token's decoded text (CDATA markers removed;
+//! HTML raw text and TOML date-times already hold text) is projected as escaped
+//! text for the target, or the conversion returns a `RenderError` (exit 2) when
+//! the target cannot represent it.
 //!
 //! Choices kept stable for goldens:
 //!

@@ -115,6 +115,26 @@ impl Builder {
         self.out.push(node)
     }
 
+    /// Keep a comment for a markup target. A markup comment is copied as-is;
+    /// a comment from another format is wrapped in `<!--…-->` so it stays a
+    /// comment in the target.
+    fn markup_comment(&mut self, src: &Doc, id: NodeId) -> NodeId {
+        let Some(Node::Comment { span }) = src.node(id) else {
+            return self.copy_leaf(src, id);
+        };
+        let raw = src.slice(*span);
+        if raw.starts_with("<!--") {
+            return self.copy_leaf(src, id);
+        }
+        let text = format!("<!--{raw}-->");
+        let start = self.out.src.len();
+        self.out.src.push_str(&text);
+        let end = self.out.src.len();
+        self.out.push(Node::Comment {
+            span: Span::new(start, end),
+        })
+    }
+
     fn pair(&mut self, key: NodeId, value: NodeId) -> NodeId {
         self.out.push(Node::Pair { key, value })
     }
@@ -143,6 +163,34 @@ fn is_root_metadata(src: &Doc, id: NodeId) -> bool {
                 ..
             })
     )
+}
+
+/// Markup targets keep comments (see the projection table); only a prolog or
+/// doctype declaration is metadata.
+fn is_markup_metadata(src: &Doc, id: NodeId) -> bool {
+    matches!(
+        src.node(id),
+        Some(Node::Raw {
+            kind: TokKind::Decl,
+            ..
+        })
+    )
+}
+
+/// The decoded text of a `Raw` token: XML CDATA markers are removed; other raw
+/// tokens (HTML raw text, TOML date-times) already hold text.
+fn raw_text(src: &Doc, span: Span) -> &str {
+    let text = src.slice(span);
+    text.strip_prefix("<![CDATA[")
+        .and_then(|rest| rest.strip_suffix("]]>"))
+        .unwrap_or(text)
+}
+
+fn is_xml_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r')
+        || ('\u{20}'..='\u{D7FF}').contains(&ch)
+        || ('\u{E000}'..='\u{FFFD}').contains(&ch)
+        || ('\u{10000}'..='\u{10FFFF}').contains(&ch)
 }
 
 /// `a.b[2]` style path for error messages.
@@ -265,7 +313,7 @@ impl Builder {
             Node::Seq { .. } => self.project_seq(src, id, keep_comments),
             Node::Scalar { .. } => Ok(self.copy_leaf(src, id)),
             Node::Raw { span, .. } => {
-                let text = src.slice(*span).to_string();
+                let text = raw_text(src, *span).to_string();
                 Ok(self.synth(&text))
             }
             Node::Elem { .. } => self.project_elem(src, id, keep_comments),
@@ -521,8 +569,8 @@ impl Builder {
             ))),
             Node::Scalar { .. } => Ok(self.copy_leaf(src, id)),
             Node::Raw { span, .. } => {
-                let text = src.slice(*span);
-                if is_toml_datetime(text) {
+                let text = raw_text(src, *span);
+                if src.fmt == "toml" && is_toml_datetime(text) {
                     Ok(self.copy_leaf(src, id))
                 } else {
                     Err(RenderError::new(format!(
@@ -690,7 +738,15 @@ impl Builder {
             } => Err(RenderError::new(format!(
                 "INI cannot express a null value at '{at}'"
             ))),
-            Node::Scalar { .. } | Node::Raw { .. } => Ok(self.copy_leaf(src, id)),
+            Node::Scalar { .. } => Ok(self.copy_leaf(src, id)),
+            Node::Raw { span, .. } => {
+                if src.fmt == "ini" {
+                    Ok(self.copy_leaf(src, id))
+                } else {
+                    let text = raw_text(src, *span).to_string();
+                    Ok(self.synth(&text))
+                }
+            }
             Node::Map { children } if top && !children.is_empty() => {
                 self.project_ini_map(src, id, false, path)
             }
@@ -841,7 +897,7 @@ fn render_csv_seqs(
 fn csv_cell(src: &Doc, id: NodeId, row: usize) -> Result<String, RenderError> {
     match src.node(id) {
         Some(Node::Scalar { .. }) => Ok(json::scalar_text(src, id)?.into_owned()),
-        Some(Node::Raw { span, .. }) => Ok(src.slice(*span).to_string()),
+        Some(Node::Raw { span, .. }) => Ok(raw_text(src, *span).to_string()),
         Some(_) => Err(RenderError::new(format!(
             "CSV cannot express a {} inside row {}",
             kind_name(src, id),
@@ -954,10 +1010,15 @@ fn render_markup(
                 .children(source.root)
                 .iter()
                 .copied()
-                .filter(|&id| !is_root_metadata(source, id))
+                .filter(|&id| !is_markup_metadata(source, id))
                 .collect();
-            let all_pairs = !children.is_empty()
-                && children
+            let content: Vec<NodeId> = children
+                .iter()
+                .copied()
+                .filter(|&id| !matches!(source.node(id), Some(Node::Comment { .. })))
+                .collect();
+            let all_pairs = !content.is_empty()
+                && content
                     .iter()
                     .all(|&id| matches!(source.node(id), Some(Node::Pair { .. })));
             if all_pairs {
@@ -1078,16 +1139,27 @@ impl Builder {
                     .children(src.root)
                     .iter()
                     .copied()
-                    .filter(|&id| !is_root_metadata(src, id))
+                    .filter(|&id| !is_markup_metadata(src, id))
                     .collect();
-                let all_pairs = !children.is_empty()
-                    && children
+                let content: Vec<NodeId> = children
+                    .iter()
+                    .copied()
+                    .filter(|&id| !matches!(src.node(id), Some(Node::Comment { .. })))
+                    .collect();
+                let all_pairs = !content.is_empty()
+                    && content
                         .iter()
                         .all(|&id| matches!(src.node(id), Some(Node::Pair { .. })));
                 if all_pairs {
-                    for &child in src.children(src.root) {
-                        if let Some(Node::Pair { key, value }) = src.node(child) {
-                            self.markup_pair(src, *key, *value, out)?;
+                    for &child in &children {
+                        match src.node(child) {
+                            Some(Node::Pair { key, value }) => {
+                                self.markup_pair(src, *key, *value, out)?;
+                            }
+                            Some(Node::Comment { .. }) => {
+                                out.push(self.markup_comment(src, child));
+                            }
+                            _ => {}
                         }
                     }
                 } else {
@@ -1102,8 +1174,14 @@ impl Builder {
                     return Ok(());
                 }
                 for &child in src.children(id) {
-                    if let Some(Node::Pair { key, value }) = src.node(child) {
-                        self.markup_pair(src, *key, *value, out)?;
+                    match src.node(child) {
+                        Some(Node::Pair { key, value }) => {
+                            self.markup_pair(src, *key, *value, out)?;
+                        }
+                        Some(Node::Comment { .. }) => {
+                            out.push(self.markup_comment(src, child));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1111,8 +1189,24 @@ impl Builder {
                 self.markup_seq(src, id, parent.unwrap_or("item"), None, out)?;
             }
             Node::Scalar { .. } => out.push(self.copy_leaf(src, id)),
-            Node::Raw { .. } => out.push(self.copy_leaf(src, id)),
-            Node::Comment { .. } => out.push(self.copy_leaf(src, id)),
+            Node::Raw { span, .. } => {
+                if src.fmt == self.out.fmt {
+                    out.push(self.copy_leaf(src, id));
+                } else {
+                    let text = raw_text(src, *span);
+                    if self.out.fmt == "xml" && text.chars().any(|ch| !is_xml_char(ch)) {
+                        return Err(RenderError::new(
+                            "XML cannot represent a control character in a raw token",
+                        ));
+                    }
+                    let node = self.synth(text);
+                    out.push(node);
+                }
+            }
+            Node::Comment { .. } => {
+                let node = self.markup_comment(src, id);
+                out.push(node);
+            }
             Node::Elem { .. } => out.push(self.markup_elem(src, id)?),
             Node::Pair { .. } => return Err(RenderError::new("cannot render a bare pair")),
         }
@@ -1161,7 +1255,8 @@ impl Builder {
         }
         for child in children {
             if matches!(src.node(child), Some(Node::Comment { .. })) {
-                out.push(self.copy_leaf(src, child));
+                let node = self.markup_comment(src, child);
+                out.push(node);
                 continue;
             }
             if matches!(src.node(child), Some(Node::Elem { .. })) {
@@ -1190,10 +1285,25 @@ impl Builder {
         else {
             return Err(RenderError::new("expected an element node"));
         };
-        let name_id = self.copy_leaf(src, *name);
         let parent_name = key_text(src, *name);
         let self_closing = *self_closing;
+        let mut content = Vec::new();
+        for child in children.clone() {
+            self.markup_content(src, child, Some(&parent_name), &mut content)?;
+        }
+        let (name_text, name_attr) =
+            if self.html && is_html_void(&parent_name) && !content.is_empty() {
+                ("entry".to_string(), Some(parent_name.clone()))
+            } else {
+                (parent_name.clone(), None)
+            };
+        let name_id = self.synth(&name_text);
         let mut attr_ids = Vec::new();
+        if let Some(value) = name_attr {
+            let key = self.synth("name");
+            let value = self.synth(&value);
+            attr_ids.push(self.pair(key, value));
+        }
         for attr in attrs.clone() {
             let Some(Node::Pair { key, value }) = src.node(attr) else {
                 continue;
@@ -1207,10 +1317,6 @@ impl Builder {
                 }
             };
             attr_ids.push(self.pair(key_id, value_id));
-        }
-        let mut content = Vec::new();
-        for child in children.clone() {
-            self.markup_content(src, child, Some(&parent_name), &mut content)?;
         }
         Ok(self.out.push(Node::Elem {
             name: name_id,
@@ -1231,7 +1337,9 @@ impl Builder {
             attrs,
             children,
         } = projected;
-        let (name, name_attr) = if valid_element_name(&name) {
+        let (name, name_attr) = if self.html && is_html_void(&name) && !children.is_empty() {
+            ("entry".to_string(), Some(name))
+        } else if valid_element_name(&name) {
             (name, None)
         } else {
             ("entry".to_string(), Some(name))

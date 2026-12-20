@@ -1054,9 +1054,13 @@ fn parse_bare(parser: &mut Parser<'_>, builder: &mut Builder) -> Result<NodeId, 
                 match number_kind(text) {
                     Ok(kind) => {
                         let lit = match kind {
-                            ScalarKind::Int => {
-                                int_lit(text).map_or_else(|| Lit::Float(float_lit(text)), Lit::Int)
-                            }
+                            ScalarKind::Int => match int_lit(text) {
+                                Some(value) => Lit::Int(value),
+                                None => {
+                                    return Err(parser
+                                        .err_at(span.start as usize, "integer is out of range"));
+                                }
+                            },
                             _ => Lit::Float(float_lit(text)),
                         };
                         Ok(builder.doc.push(Node::Scalar { kind, span, lit }))
@@ -1365,8 +1369,35 @@ fn int_lit(text: &str) -> Option<i64> {
         (10, body)
     };
     let cleaned: String = digits.chars().filter(|&ch| ch != '_').collect();
-    let value = i64::from_str_radix(&cleaned, radix).ok()?;
-    Some(if negative { -value } else { value })
+    let magnitude = u64::from_str_radix(&cleaned, radix).ok()?;
+    if negative {
+        if magnitude == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(magnitude).ok().map(|value| -value)
+        }
+    } else {
+        i64::try_from(magnitude).ok()
+    }
+}
+
+/// Canonical TOML spelling of a float: `inf`, `-inf`, `nan`, or a decimal with
+/// `.0` when it would otherwise read as an integer.
+fn toml_float(value: f64) -> String {
+    if value.is_nan() {
+        return "nan".to_string();
+    }
+    if value == f64::INFINITY {
+        return "inf".to_string();
+    }
+    if value == f64::NEG_INFINITY {
+        return "-inf".to_string();
+    }
+    let mut text = value.to_string();
+    if !text.contains(['.', 'e', 'E']) {
+        text.push_str(".0");
+    }
+    text
 }
 
 /// Resolve a TOML float, including `inf`/`nan` and underscores.
@@ -1677,7 +1708,7 @@ fn render_value_inner(doc: &Doc, id: NodeId, out: &mut Out<'_>) -> Result<(), Re
             out.tok(TokKind::Str, &quote_string(&text));
             Ok(())
         }
-        Some(Node::Scalar { kind, span, .. }) => {
+        Some(Node::Scalar { kind, span, lit }) => {
             let token = match kind {
                 ScalarKind::Int | ScalarKind::Float => TokKind::Num,
                 ScalarKind::Bool => TokKind::Bool,
@@ -1687,7 +1718,19 @@ fn render_value_inner(doc: &Doc, id: NodeId, out: &mut Out<'_>) -> Result<(), Re
                 ScalarKind::Str => TokKind::Str,
                 ScalarKind::Raw => TokKind::Raw,
             };
-            out.tok(token, doc.slice(*span));
+            let rendered = match kind {
+                ScalarKind::Int | ScalarKind::Float => match lit {
+                    Lit::Int(value) => value.to_string(),
+                    Lit::Float(value) => toml_float(*value),
+                    _ => doc.slice(*span).to_string(),
+                },
+                ScalarKind::Bool => match lit {
+                    Lit::Bool(value) => (*value).to_string(),
+                    _ => doc.slice(*span).to_string(),
+                },
+                _ => doc.slice(*span).to_string(),
+            };
+            out.tok(token, &rendered);
             Ok(())
         }
         Some(Node::Raw { kind, span }) => {
@@ -1883,8 +1926,15 @@ mod tests {
                     out.push(')');
                 }
                 Node::Elem { .. } => out.push_str("elem"),
-                Node::Scalar { kind, .. } => {
-                    let _ = write!(out, "{kind:?}({:?})", doc.leaf_text(id).unwrap_or_default());
+                Node::Scalar { kind, lit, .. } => {
+                    let text = match lit {
+                        Lit::Str(text) | Lit::Raw(text) => text.to_string(),
+                        Lit::Int(value) => value.to_string(),
+                        Lit::Float(value) => value.to_string(),
+                        Lit::Bool(value) => value.to_string(),
+                        Lit::Null => "null".to_string(),
+                    };
+                    let _ = write!(out, "{kind:?}({text:?})");
                 }
                 Node::Comment { .. } => out.push_str("comment"),
                 Node::Raw { kind, .. } => {
@@ -2059,7 +2109,7 @@ name = "beta"
             }
         }
         let minified = render(&doc, Style::Minify);
-        assert_eq!(minified, "a=inf\nb=-nan\nc=+inf");
+        assert_eq!(minified, "a=inf\nb=nan\nc=inf");
     }
 
     #[test]

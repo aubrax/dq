@@ -62,7 +62,8 @@ impl Op {
 /// The right-hand side of a predicate.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Lit {
-    Num(f64),
+    Int(i64),
+    Float(f64),
     Str(String),
     Bool(bool),
     Null,
@@ -596,11 +597,20 @@ impl Parser<'_> {
                 kind: Tok::Num(text),
                 pos,
             }) => {
-                let value = text
-                    .parse::<f64>()
-                    .map_err(|_| self.err_at(*pos, "number is out of range"))?;
+                let pos = *pos;
+                let lit = if text.contains('.') {
+                    Lit::Float(
+                        text.parse::<f64>()
+                            .map_err(|_| self.err_at(pos, "number is out of range"))?,
+                    )
+                } else {
+                    Lit::Int(
+                        text.parse::<i64>()
+                            .map_err(|_| self.err_at(pos, "integer is out of range"))?,
+                    )
+                };
                 self.pos += 1;
-                Ok(Lit::Num(value))
+                Ok(lit)
             }
             Some(Token {
                 kind: Tok::Str(text),
@@ -682,7 +692,7 @@ mod tests {
                     Predicate(Condition {
                         path: vec![Field("age".into())],
                         op: Op::Ge,
-                        lit: Lit::Num(30.0),
+                        lit: Lit::Int(30),
                         col: 16,
                     }),
                 ],

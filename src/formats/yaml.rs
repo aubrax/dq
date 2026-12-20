@@ -549,7 +549,7 @@ impl<'a> Parser<'a> {
     ) -> Result<(), ParseError> {
         let line = self.line().expect("pair line");
         let key = self.parse_key(key_start, line.end)?;
-        if key.text.starts_with("<<") {
+        if !key.quoted && key.text == "<<" {
             return Err(self.error(
                 key.span.start as usize,
                 "merge keys ('<<') are not supported in v1",
@@ -625,6 +625,7 @@ impl<'a> Parser<'a> {
                 text: text.clone(),
                 span: Span::new(start, end),
                 colon: position,
+                quoted: true,
             });
         }
         let bytes = self.src.as_bytes();
@@ -667,6 +668,7 @@ impl<'a> Parser<'a> {
             text: text.clone(),
             span: Span::new(start, end),
             colon,
+            quoted: false,
         })
     }
 
@@ -726,10 +728,11 @@ impl<'a> Parser<'a> {
                     return Ok(self.null_at(position));
                 }
                 let kind = resolve_plain(text);
+                let lit = plain_lit(text).map_err(|msg| self.error(position, msg))?;
                 let node = self.doc.push(Node::Scalar {
                     kind,
                     span: Span::new(position, end),
-                    lit: plain_lit(text),
+                    lit,
                 });
                 self.index += 1;
                 Ok(node)
@@ -860,6 +863,7 @@ struct Key {
     text: String,
     span: Span,
     colon: usize,
+    quoted: bool,
 }
 
 fn build_block_text(style: u8, lines: &[String], chomp: Chomp) -> String {
@@ -1095,14 +1099,19 @@ fn push_hex(
             "incomplete hexadecimal escape",
         ));
     }
-    let text = &src[start..end];
-    let value = u32::from_str_radix(text, 16).map_err(|_| {
-        ParseError::new(
-            src,
-            Span::new(start, end),
-            format!("invalid hexadecimal escape '{text}'"),
-        )
-    })?;
+    let bytes = &src.as_bytes()[start..end];
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    let mut value = 0_u32;
+    for &byte in bytes {
+        let Some(digit) = (byte as char).to_digit(16) else {
+            return Err(ParseError::new(
+                src,
+                Span::new(start, end),
+                format!("invalid hexadecimal escape '{text}'"),
+            ));
+        };
+        value = value * 16 + digit;
+    }
     let ch = char::from_u32(value).ok_or_else(|| {
         ParseError::new(
             src,
@@ -1184,15 +1193,15 @@ fn number_kind(text: &str) -> Option<ScalarKind> {
 }
 
 /// Resolve a plain scalar to its canonical value, matching [`resolve_plain`].
-fn plain_lit(text: &str) -> Lit {
-    match resolve_plain(text) {
+fn plain_lit(text: &str) -> Result<Lit, &'static str> {
+    Ok(match resolve_plain(text) {
         ScalarKind::Str => Lit::Str(text.into()),
         ScalarKind::Null => Lit::Null,
         ScalarKind::Bool => Lit::Bool(text.eq_ignore_ascii_case("true")),
-        ScalarKind::Int => int_lit(text).map_or_else(|| Lit::Float(float_lit(text)), Lit::Int),
+        ScalarKind::Int => Lit::Int(int_lit(text).ok_or("integer is out of range")?),
         ScalarKind::Float => Lit::Float(float_lit(text)),
         ScalarKind::Raw => Lit::Raw(text.into()),
-    }
+    })
 }
 
 fn split_sign(text: &str) -> (bool, &str) {
@@ -1215,8 +1224,16 @@ fn int_lit(text: &str) -> Option<i64> {
         (10, body)
     };
     let cleaned: String = digits.chars().filter(|&ch| ch != '_').collect();
-    let value = i64::from_str_radix(&cleaned, radix).ok()?;
-    Some(if negative { -value } else { value })
+    let magnitude = u64::from_str_radix(&cleaned, radix).ok()?;
+    if negative {
+        if magnitude == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(magnitude).ok().map(|value| -value)
+        }
+    } else {
+        i64::try_from(magnitude).ok()
+    }
 }
 
 /// Resolve a YAML float, including `.inf`/`.nan` and underscores.
@@ -1332,10 +1349,12 @@ fn parse_flow(
             }
             *position = end;
             let text = &src[start..end];
+            let lit =
+                plain_lit(text).map_err(|msg| ParseError::new(src, Span::new(start, end), msg))?;
             Ok(doc.push(Node::Scalar {
                 kind: resolve_plain(text),
                 span: Span::new(start, end),
-                lit: plain_lit(text),
+                lit,
             }))
         }
     }
@@ -1390,7 +1409,7 @@ fn parse_flow_map(
                 ));
             }
             let text = &src[start..end];
-            if text.starts_with("<<") {
+            if text == "<<" {
                 return Err(ParseError::new(
                     src,
                     Span::new(start, end),
@@ -1854,34 +1873,42 @@ fn render_scalar(
     inline: bool,
 ) -> Result<(), RenderError> {
     match doc.node(id) {
-        Some(Node::Scalar { kind, span, .. }) => {
+        Some(Node::Scalar { kind, span, lit }) => {
             let text = doc.leaf_text(id).unwrap_or_default();
             match kind {
                 ScalarKind::Str => {
-                    let block = inline
-                        && (1..=9).contains(&out.step)
-                        && (text.contains('\n') || text.contains('\r'));
+                    let control = text
+                        .chars()
+                        .any(|ch| ch == '\r' || (ch < '\u{20}' && ch != '\n') || ch == '\u{7f}');
+                    let block =
+                        inline && (1..=9).contains(&out.step) && text.contains('\n') && !control;
                     if block {
                         render_block_scalar(&text, out);
                     } else {
                         out.tok(TokKind::Str, &quote(&text, false));
                     }
                 }
-                ScalarKind::Bool => out.tok(
-                    TokKind::Bool,
-                    if text.eq_ignore_ascii_case("true") {
-                        "true"
-                    } else {
-                        "false"
-                    },
-                ),
+                ScalarKind::Bool => {
+                    let value = match lit {
+                        Lit::Bool(value) => *value,
+                        _ => text.eq_ignore_ascii_case("true"),
+                    };
+                    out.tok(TokKind::Bool, if value { "true" } else { "false" });
+                }
                 ScalarKind::Null => out.tok(TokKind::Null, "null"),
                 ScalarKind::Int | ScalarKind::Float => {
-                    let source = doc.slice(*span);
-                    if source.is_empty() {
-                        return Err(RenderError::new("YAML scalar lost its source text"));
-                    }
-                    out.tok(TokKind::Num, source);
+                    let rendered = match lit {
+                        Lit::Int(value) => value.to_string(),
+                        Lit::Float(value) => yaml_float(*value),
+                        _ => {
+                            let source = doc.slice(*span);
+                            if source.is_empty() {
+                                return Err(RenderError::new("YAML scalar lost its source text"));
+                            }
+                            source.to_string()
+                        }
+                    };
+                    out.tok(TokKind::Num, &rendered);
                 }
                 ScalarKind::Raw => out.tok(TokKind::Raw, doc.slice(*span)),
             }
@@ -1990,25 +2017,31 @@ fn render_flow_value_inner(doc: &Doc, id: NodeId, out: &mut Out<'_>) -> Result<(
             out.tok(TokKind::Punct, "]");
             Ok(())
         }
-        Some(Node::Scalar { kind, span, .. }) => {
+        Some(Node::Scalar { kind, span, lit }) => {
             let text = doc.leaf_text(id).unwrap_or_default();
             match kind {
                 ScalarKind::Str => out.tok(TokKind::Str, &quote(&text, true)),
-                ScalarKind::Bool => out.tok(
-                    TokKind::Bool,
-                    if text.eq_ignore_ascii_case("true") {
-                        "true"
-                    } else {
-                        "false"
-                    },
-                ),
+                ScalarKind::Bool => {
+                    let value = match lit {
+                        Lit::Bool(value) => *value,
+                        _ => text.eq_ignore_ascii_case("true"),
+                    };
+                    out.tok(TokKind::Bool, if value { "true" } else { "false" });
+                }
                 ScalarKind::Null => out.tok(TokKind::Null, "null"),
                 ScalarKind::Int | ScalarKind::Float => {
-                    let source = doc.slice(*span);
-                    if source.is_empty() {
-                        return Err(RenderError::new("YAML scalar lost its source text"));
-                    }
-                    out.tok(TokKind::Num, source);
+                    let rendered = match lit {
+                        Lit::Int(value) => value.to_string(),
+                        Lit::Float(value) => yaml_float(*value),
+                        _ => {
+                            let source = doc.slice(*span);
+                            if source.is_empty() {
+                                return Err(RenderError::new("YAML scalar lost its source text"));
+                            }
+                            source.to_string()
+                        }
+                    };
+                    out.tok(TokKind::Num, &rendered);
                 }
                 ScalarKind::Raw => out.tok(TokKind::Raw, doc.slice(*span)),
             }
@@ -2046,7 +2079,13 @@ fn needs_quote(text: &str, flow: bool) -> bool {
     if "-?:,[]{}#&*!|>'\"%@`".contains(first) {
         return true;
     }
-    if text.contains('\n') || text.contains('\r') || text.contains('\t') {
+    if text == "..." || text.starts_with("<<") {
+        return true;
+    }
+    if text
+        .chars()
+        .any(|ch| (ch as u32) < 0x20 || ch as u32 == 0x7f)
+    {
         return true;
     }
     if text.contains(": ") || text.contains(" #") {
@@ -2063,6 +2102,25 @@ fn needs_quote(text: &str, flow: bool) -> bool {
         return true;
     }
     false
+}
+
+/// Canonical YAML spelling of a float: `.inf`, `-.inf`, `.nan`, or a decimal
+/// with `.0` when it would otherwise read as an integer.
+fn yaml_float(value: f64) -> String {
+    if value.is_nan() {
+        return ".nan".to_string();
+    }
+    if value == f64::INFINITY {
+        return ".inf".to_string();
+    }
+    if value == f64::NEG_INFINITY {
+        return "-.inf".to_string();
+    }
+    let mut text = value.to_string();
+    if !text.contains(['.', 'e', 'E']) {
+        text.push_str(".0");
+    }
+    text
 }
 
 fn quote(text: &str, flow: bool) -> String {
@@ -2146,13 +2204,15 @@ mod tests {
                     walk(doc, *value, out, skip_comments);
                     out.push(')');
                 }
-                Some(Node::Scalar { kind, .. }) => {
-                    let _ = write!(
-                        out,
-                        "{:?}:{:?}",
-                        kind,
-                        doc.leaf_text(id).unwrap_or_default()
-                    );
+                Some(Node::Scalar { kind, lit, .. }) => {
+                    let text = match lit {
+                        Lit::Str(text) | Lit::Raw(text) => text.to_string(),
+                        Lit::Int(value) => value.to_string(),
+                        Lit::Float(value) => value.to_string(),
+                        Lit::Bool(value) => value.to_string(),
+                        Lit::Null => "null".to_string(),
+                    };
+                    let _ = write!(out, "{kind:?}:{text:?}");
                 }
                 Some(Node::Comment { span }) => {
                     let _ = write!(out, "comment:{:?}", doc.slice(*span));
