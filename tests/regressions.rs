@@ -520,7 +520,6 @@ fn raw_prints_null_bool_float_and_multiline_strings() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "F12: YAML compact sequences bypass MAX_DEPTH and overflow the stack"]
 fn ten_thousand_deep_yaml_is_a_parse_error_not_an_abort() {
     let mut input = Vec::new();
     for _ in 0..10_000 {
@@ -530,10 +529,10 @@ fn ten_thousand_deep_yaml_is_a_parse_error_not_an_abort() {
     let output = run_with_stdin(&["fmt", "--from", "yaml"], &input);
     assert_no_abort(&output, "10k-deep YAML");
     assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(stderr(&output).contains("256"), "{}", stderr(&output));
 }
 
 #[test]
-#[ignore = "F12: HTML nesting has no depth guard and overflows the stack"]
 fn ten_thousand_deep_html_is_a_parse_error_not_an_abort() {
     let mut input = Vec::new();
     for _ in 0..10_000 {
@@ -546,10 +545,26 @@ fn ten_thousand_deep_html_is_a_parse_error_not_an_abort() {
     let output = run_with_stdin(&["fmt", "--from", "html"], &input);
     assert_no_abort(&output, "10k-deep HTML");
     assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(stderr(&output).contains("256"), "{}", stderr(&output));
 }
 
 #[test]
-#[ignore = "F12: `..` on 10k-deep YAML overflows the stack in a debug build"]
+fn ten_thousand_deep_json_and_xml_are_parse_errors_not_aborts() {
+    let json = format!("{}1{}", "[".repeat(10_000), "]".repeat(10_000));
+    let xml = format!("{}1{}", "<a>".repeat(10_000), "</a>".repeat(10_000));
+    for (format, input) in [("json", json), ("xml", xml)] {
+        let output = run_with_stdin(&["fmt", "--from", format], input.as_bytes());
+        assert_no_abort(&output, &format!("10k-deep {format}"));
+        assert_eq!(code(&output), 2, "{format}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("256"),
+            "{format}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
 fn recursive_descent_terminates_on_ten_thousand_deep_yaml() {
     let mut input = Vec::new();
     for _ in 0..10_000 {
@@ -558,8 +573,9 @@ fn recursive_descent_terminates_on_ten_thousand_deep_yaml() {
     input.extend_from_slice(b"1\n");
     let output = run_with_stdin(&["query", "..", "--from", "yaml"], &input);
     assert_no_abort(&output, "10k-deep YAML `..`");
-    assert_eq!(code(&output), 0, "{}", stderr(&output));
-    assert_eq!(stdout(&output).lines().count(), 10_001);
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(stdout(&output).is_empty());
+    assert!(stderr(&output).contains("256"), "{}", stderr(&output));
 }
 
 // ---------------------------------------------------------------------------
@@ -722,9 +738,9 @@ fn render_errors_exit_2() {
     // `query`: a non-finite float has no JSON projection (F6).
     let query = run_with_stdin(&["query", ".", "--from", "yaml"], b"a: .inf\n");
     assert_eq!(code(&query), 2, "{}", stderr(&query));
-    // `fmt`: INI still rejects a lone CR in a value (F11); the exit code is the
-    // render-error contract, not an I/O failure.
-    let fmt = run_with_stdin(&["fmt", "--from", "ini"], b"a = 1\rb = 2\r");
+    // `fmt`: an INI section name containing '[' parses but cannot be rendered;
+    // the exit code is the render-error contract, not an I/O failure.
+    let fmt = run_with_stdin(&["fmt", "--from", "ini"], b"[a[b]\nx = 1\n");
     assert_eq!(code(&fmt), 2, "{}", stderr(&fmt));
 }
 
@@ -733,7 +749,6 @@ fn render_errors_exit_2() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "F8: the XML parser does not strip a UTF-8 BOM"]
 fn xml_bom_is_accepted() {
     let output = run_with_stdin(
         &["fmt", "--minify", "--from", "xml"],
@@ -744,7 +759,6 @@ fn xml_bom_is_accepted() {
 }
 
 #[test]
-#[ignore = "F9: the HTML parser keeps a BOM as a text node"]
 fn html_bom_is_not_content() {
     let formatted = run_with_stdin(
         &["fmt", "--minify", "--from", "html"],
@@ -762,7 +776,6 @@ fn html_bom_is_not_content() {
 }
 
 #[test]
-#[ignore = "F10: YAML only splits lines on LF; a lone CR stays inside the scalar"]
 fn yaml_lone_cr_is_a_line_break() {
     let output = run_with_stdin(&["fmt", "--from", "yaml"], b"a: 1\rb: 2\r");
     assert_eq!(code(&output), 0, "{}", stderr(&output));
@@ -770,11 +783,49 @@ fn yaml_lone_cr_is_a_line_break() {
 }
 
 #[test]
-#[ignore = "F11: INI keeps a lone CR in the value and then fails to render it (exit 4)"]
 fn ini_lone_cr_is_a_line_break() {
     let output = run_with_stdin(&["fmt", "--from", "ini"], b"a = 1\rb = 2\r");
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     assert_eq!(stdout(&output), "a = 1\nb = 2\n");
+}
+
+#[test]
+fn yaml_rejects_a_literal_nul_with_line_and_column() {
+    let output = run_with_stdin(&["fmt", "--from", "yaml"], b"a: x\x00y\n");
+    assert_no_abort(&output, "YAML NUL");
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("NUL"), "{err:?}");
+    assert!(err.contains("1:5"), "{err:?}");
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn html_replaces_nul_with_replacement_character() {
+    let output = run_with_stdin(
+        &["fmt", "--minify", "--from", "html"],
+        b"<p title=\"a\x00b\">c\x00d</p>",
+    );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert_eq!(stdout(&output), "<p title=\"a\u{fffd}b\">c\u{fffd}d</p>\n");
+
+    let dot = run_with_stdin(&["query", ".", "--from", "html"], b"<p>a\x00b</p>");
+    assert_eq!(code(&dot), 0, "{}", stderr(&dot));
+    assert_eq!(
+        stdout(&dot),
+        "{\"tag\":\"p\",\"attrs\":{},\"children\":[\"a\u{fffd}b\"]}\n"
+    );
+}
+
+#[test]
+fn xml_normalises_cr_and_crlf_to_lf_in_text_and_attributes() {
+    let source = b"<a x=\"1\r\n2\r3\">t\r\n4\r5</a>";
+    let output = run_with_stdin(&["query", ".", "--from", "xml"], source);
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "{\"tag\":\"a\",\"attrs\":{\"x\":\"1\\n2\\n3\"},\"children\":[\"t\\n4\\n5\"]}\n"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -796,13 +847,42 @@ fn assert_self_conversion_settles(format: &str, fixture: &str) {
 }
 
 #[test]
-#[ignore = "F7: an Elem root child is wrapped in another <root>; rawtext is re-encoded"]
 fn xml_to_xml_conversion_settles() {
     assert_self_conversion_settles("xml", "xml/input/sample.xml");
 }
 
 #[test]
-#[ignore = "F7: an html Elem root child is wrapped again; rawtext is re-encoded"]
 fn html_to_html_conversion_settles() {
     assert_self_conversion_settles("html", "html/input/sample.html");
+}
+
+#[test]
+fn markup_self_conversion_keeps_rawtext_and_cdata_verbatim() {
+    let cases = [
+        (
+            "html",
+            "<html><body><script>if (a < b) {}</script><pre>x  y</pre></body></html>",
+            "<script>if (a < b) {}</script>",
+        ),
+        (
+            "xml",
+            "<root><data><![CDATA[x < y && z]]></data></root>",
+            "<![CDATA[x < y && z]]>",
+        ),
+    ];
+    for (format, source, raw) in cases {
+        let hop1 = run_with_stdin(
+            &["convert", "--to", format, "--from", format, "--minify"],
+            source.as_bytes(),
+        );
+        assert_eq!(code(&hop1), 0, "{format} hop 1: {}", stderr(&hop1));
+        let text = stdout(&hop1);
+        assert!(text.contains(raw), "{format}: raw text changed: {text}");
+        let hop2 = run_with_stdin(
+            &["convert", "--to", format, "--from", format, "--minify"],
+            &hop1.stdout,
+        );
+        assert_eq!(code(&hop2), 0, "{format} hop 2: {}", stderr(&hop2));
+        assert_eq!(stdout(&hop1), stdout(&hop2), "{format} did not settle");
+    }
 }
