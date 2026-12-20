@@ -34,10 +34,11 @@
 
 use std::collections::HashSet;
 
-use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
+use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind, scalar_text};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
-use crate::formats::{Format, OptionSupport, Options, Sniff, json};
+use crate::formats::project;
+use crate::formats::{Format, OptionSupport, Options, Sniff};
 use crate::render::RenderOpts;
 
 /// The CSV/TSV format.
@@ -301,16 +302,7 @@ fn root_seq(doc: &Doc) -> Option<NodeId> {
                 .children(doc.root)
                 .iter()
                 .copied()
-                .filter(|&id| {
-                    !matches!(
-                        doc.node(id),
-                        Some(Node::Comment { .. })
-                            | Some(Node::Raw {
-                                kind: TokKind::Decl,
-                                ..
-                            })
-                    )
-                })
+                .filter(|&id| !project::is_root_metadata(doc, id))
                 .collect();
             (values.len() == 1 && matches!(doc.node(values[0]), Some(Node::Seq { .. })))
                 .then_some(values[0])
@@ -434,17 +426,10 @@ fn quote_field(text: &str, delim: u8) -> String {
     out
 }
 
-fn raw_text(doc: &Doc, span: Span) -> &str {
-    let text = doc.slice(span);
-    text.strip_prefix("<![CDATA[")
-        .and_then(|rest| rest.strip_suffix("]]>"))
-        .unwrap_or(text)
-}
-
 fn key_text(doc: &Doc, id: NodeId) -> Result<String, RenderError> {
     match doc.node(id) {
-        Some(Node::Scalar { .. }) => Ok(json::scalar_text(doc, id)?.into_owned()),
-        Some(Node::Raw { span, .. }) => Ok(raw_text(doc, *span).to_string()),
+        Some(Node::Scalar { .. }) => Ok(scalar_text(doc, id)?.into_owned()),
+        Some(Node::Raw { span, .. }) => Ok(project::raw_text(doc, *span).to_string()),
         Some(_) => Err(RenderError::new("CSV header cell must be a scalar")),
         None => Err(RenderError::new("CSV header cell is outside the document")),
     }
@@ -452,8 +437,8 @@ fn key_text(doc: &Doc, id: NodeId) -> Result<String, RenderError> {
 
 fn cell_text(doc: &Doc, id: NodeId, row: usize) -> Result<String, RenderError> {
     match doc.node(id) {
-        Some(Node::Scalar { .. }) => Ok(json::scalar_text(doc, id)?.into_owned()),
-        Some(Node::Raw { span, .. }) => Ok(raw_text(doc, *span).to_string()),
+        Some(Node::Scalar { .. }) => Ok(scalar_text(doc, id)?.into_owned()),
+        Some(Node::Raw { span, .. }) => Ok(project::raw_text(doc, *span).to_string()),
         Some(Node::Map { .. }) => Err(RenderError::new(format!(
             "CSV cannot express a nested map inside row {}",
             row + 1

@@ -41,6 +41,7 @@ use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
 use crate::formats::lexer::MAX_DEPTH;
+use crate::formats::project::{self, Builder as ProjectBuilder};
 use crate::formats::{Format, ParseOpts, Sniff};
 use crate::render::{RenderOpts, Style};
 
@@ -69,7 +70,194 @@ impl Format for Toml {
     }
 
     fn render(&self, doc: &Doc, opts: &RenderOpts, sink: &mut dyn Sink) -> Result<(), RenderError> {
-        render_document(doc, opts, sink)
+        if doc.fmt == "toml" {
+            return render_document(doc, opts, sink);
+        }
+        let projected = project_toml(doc)?;
+        render_document(&projected, opts, sink)
+    }
+}
+
+/// Project a foreign tree into TOML's table shape.
+fn project_toml(source: &Doc) -> Result<Doc, RenderError> {
+    let mut builder = ProjectBuilder::new(source, "toml");
+    let map = builder.project_toml_root(source)?;
+    builder.out.root = map;
+    Ok(builder.into_doc())
+}
+
+impl ProjectBuilder {
+    fn project_toml_root(&mut self, src: &Doc) -> Result<NodeId, RenderError> {
+        let mut path = Vec::new();
+        match src.node(src.root) {
+            Some(Node::Root { .. }) => {
+                let values: Vec<NodeId> = src
+                    .children(src.root)
+                    .iter()
+                    .copied()
+                    .filter(|&id| !project::is_root_metadata(src, id))
+                    .collect();
+                let all_pairs = !values.is_empty()
+                    && values
+                        .iter()
+                        .all(|&id| matches!(src.node(id), Some(Node::Pair { .. })));
+                if all_pairs {
+                    self.project_toml_map(src, src.root, &mut path)
+                } else if values.len() == 1 {
+                    match src.node(values[0]) {
+                        Some(Node::Map { .. }) => self.project_toml_map(src, values[0], &mut path),
+                        Some(Node::Elem { name, .. }) => Err(RenderError::new(format!(
+                            "TOML cannot represent an element node '{}' at the document root",
+                            project::key_text(src, *name)
+                        ))),
+                        _ => Err(RenderError::new(
+                            "TOML document root must be a table (a map)",
+                        )),
+                    }
+                } else if values.is_empty() {
+                    Ok(self.map_of(Vec::new()))
+                } else {
+                    Err(RenderError::new(
+                        "TOML document root must be a table (a map)",
+                    ))
+                }
+            }
+            Some(Node::Map { .. }) => self.project_toml_map(src, src.root, &mut path),
+            Some(Node::Elem { name, .. }) => Err(RenderError::new(format!(
+                "TOML cannot represent an element node '{}' at the document root",
+                project::key_text(src, *name)
+            ))),
+            _ => Err(RenderError::new(
+                "TOML document root must be a table (a map)",
+            )),
+        }
+    }
+
+    fn project_toml_map(
+        &mut self,
+        src: &Doc,
+        map: NodeId,
+        path: &mut Vec<String>,
+    ) -> Result<NodeId, RenderError> {
+        let mut children = Vec::new();
+        for &child in src.children(map) {
+            let Some(Node::Pair { key, value }) = src.node(child) else {
+                return Err(RenderError::new(format!(
+                    "TOML cannot represent a {} inside '{}'",
+                    project::kind_name(src, child),
+                    project::path_string(path)
+                )));
+            };
+            let name = project::key_text(src, *key);
+            path.push(name.clone());
+            let value = self.project_toml_value(src, *value, path)?;
+            path.pop();
+            let key = self.synth(&name);
+            children.push(self.pair(key, value));
+        }
+        Ok(self.map_of(children))
+    }
+
+    fn project_toml_value(
+        &mut self,
+        src: &Doc,
+        id: NodeId,
+        path: &mut Vec<String>,
+    ) -> Result<NodeId, RenderError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(project::nested_too_deeply());
+        }
+        self.depth += 1;
+        let result = self.project_toml_value_inner(src, id, path);
+        self.depth -= 1;
+        result
+    }
+
+    fn project_toml_value_inner(
+        &mut self,
+        src: &Doc,
+        id: NodeId,
+        path: &mut Vec<String>,
+    ) -> Result<NodeId, RenderError> {
+        let at = project::path_string(path);
+        match src
+            .node(id)
+            .ok_or_else(|| RenderError::new("node is outside the document"))?
+        {
+            Node::Scalar {
+                kind: ScalarKind::Null,
+                ..
+            } => Err(RenderError::new(format!(
+                "TOML cannot represent a null value at '{at}'"
+            ))),
+            Node::Scalar { .. } => Ok(self.copy_leaf(src, id)),
+            Node::Raw { span, .. } => {
+                let text = project::raw_text(src, *span);
+                if src.fmt == "toml" && is_toml_datetime(text) {
+                    Ok(self.copy_leaf(src, id))
+                } else {
+                    Err(RenderError::new(format!(
+                        "TOML cannot represent the raw value '{text}' at '{at}'"
+                    )))
+                }
+            }
+            Node::Map { .. } => self.project_toml_map(src, id, path),
+            Node::Seq { .. } => {
+                let mut children = Vec::new();
+                for (index, &child) in src.children(id).iter().enumerate() {
+                    path.push(format!("[{index}]"));
+                    let value = self.project_toml_value(src, child, path)?;
+                    path.pop();
+                    children.push(value);
+                }
+                Ok(self.seq_of(children))
+            }
+            Node::Comment { .. } => Err(RenderError::new(format!(
+                "TOML cannot represent a comment at '{at}'"
+            ))),
+            Node::Elem { name, .. } => Err(RenderError::new(format!(
+                "TOML cannot represent an element node '{}' at '{at}'",
+                project::key_text(src, *name)
+            ))),
+            Node::Pair { .. } => Err(RenderError::new(format!(
+                "TOML cannot represent a bare pair at '{at}'"
+            ))),
+            Node::Root { .. } => Err(RenderError::new(
+                "TOML cannot represent a nested document root",
+            )),
+        }
+    }
+}
+
+/// A TOML date, time or date-time is the one untyped token TOML can re-emit.
+fn is_toml_datetime(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let date = bytes.len() >= 10
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit);
+    let time = bytes.len() >= 8
+        && bytes[..2].iter().all(u8::is_ascii_digit)
+        && bytes[2] == b':'
+        && bytes[3..5].iter().all(u8::is_ascii_digit)
+        && bytes[5] == b':'
+        && bytes[6..8].iter().all(u8::is_ascii_digit);
+    date || time
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    fn recognises_toml_datetimes() {
+        assert!(is_toml_datetime("1979-05-27"));
+        assert!(is_toml_datetime("07:32:00"));
+        assert!(is_toml_datetime("1979-05-27T07:32:00Z"));
+        assert!(!is_toml_datetime("hello"));
+        assert!(!is_toml_datetime("1"));
     }
 }
 
@@ -1840,16 +2028,16 @@ fn render_array_multiline(
 }
 
 fn inline_len(doc: &Doc, seq: NodeId) -> Result<usize, RenderError> {
-    let mut text = String::new();
+    let mut sink = crate::core::sink::PlainSink::new();
     {
         let opts = RenderOpts {
             style: Style::Minify,
             ..Default::default()
         };
-        let mut out = Out::new(&mut text, &opts);
+        let mut out = Out::new(&mut sink, &opts);
         render_array_inline(doc, seq, &mut out)?;
     }
-    Ok(text.chars().count())
+    Ok(sink.as_str().chars().count())
 }
 
 fn quote_key(name: &str) -> String {

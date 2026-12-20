@@ -33,6 +33,7 @@ use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
 use crate::formats::lexer::{MAX_DEPTH, split_lines};
+use crate::formats::project::Builder;
 use crate::formats::{Format, ParseOpts, Sniff};
 use crate::render::{RenderOpts, Style};
 
@@ -62,8 +63,55 @@ impl Format for Yaml {
     }
 
     fn render(&self, doc: &Doc, opts: &RenderOpts, sink: &mut dyn Sink) -> Result<(), RenderError> {
-        render_document(doc, opts, sink)
+        if doc.fmt == "yaml" {
+            return render_document(doc, opts, sink);
+        }
+        let projected = project_yaml(doc)?;
+        render_document(&projected, opts, sink)
     }
+}
+
+/// Project a foreign tree into YAML's document/comment shape.
+fn project_yaml(source: &Doc) -> Result<Doc, RenderError> {
+    let mut builder = Builder::new(source, "yaml");
+    let root = builder.out.root;
+    if matches!(source.node(source.root), Some(Node::Root { .. })) {
+        let mut leading = Vec::new();
+        let mut values = Vec::new();
+        for &child in source.children(source.root) {
+            match source.node(child) {
+                Some(Node::Comment { .. }) => leading.push(builder.copy_leaf(source, child)),
+                Some(Node::Raw {
+                    kind: TokKind::Decl,
+                    ..
+                }) => {}
+                _ => values.push(child),
+            }
+        }
+        let all_pairs = !values.is_empty()
+            && values
+                .iter()
+                .all(|&id| matches!(source.node(id), Some(Node::Pair { .. })));
+        let value = if all_pairs {
+            builder.project_map(source, source.root, true)?
+        } else if values.len() == 1 {
+            builder.project_value(source, values[0], true)?
+        } else {
+            let mut children = Vec::new();
+            for id in values {
+                children.push(builder.project_value(source, id, true)?);
+            }
+            builder.seq_of(children)
+        };
+        for node in leading {
+            builder.out.push_child(root, node);
+        }
+        builder.out.push_child(root, value);
+    } else {
+        let value = builder.project_value(source, source.root, true)?;
+        builder.out.push_child(root, value);
+    }
+    Ok(builder.into_doc())
 }
 
 /// A leading `---\n` is a strong signal; a bare `key:` first line is weak
@@ -2163,7 +2211,7 @@ mod tests {
     }
 
     fn render(doc: &Doc, style: Style) -> String {
-        let mut sink = String::new();
+        let mut sink = crate::core::sink::PlainSink::new();
         Yaml.render(
             doc,
             &RenderOpts {
@@ -2173,7 +2221,7 @@ mod tests {
             &mut sink,
         )
         .expect("render");
-        sink
+        sink.into_string()
     }
 
     fn signature(doc: &Doc) -> String {
@@ -2511,7 +2559,7 @@ strip: |-
             self_closing: true,
         });
         doc.push_child(doc.root, elem);
-        let mut sink = String::new();
+        let mut sink = crate::core::sink::PlainSink::new();
         let error = Yaml
             .render(&doc, &RenderOpts::default(), &mut sink)
             .unwrap_err();

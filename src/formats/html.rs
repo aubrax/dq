@@ -30,6 +30,7 @@ use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
 use crate::formats::lexer::MAX_DEPTH;
+use crate::formats::project::{self, MarkupBuilder, MarkupRules};
 use crate::formats::{Format, OptionSupport, ParseOpts, Sniff};
 use crate::render::{RenderOpts, Writer};
 
@@ -64,8 +65,135 @@ impl Format for Html {
 
     fn render(&self, doc: &Doc, opts: &RenderOpts, sink: &mut dyn Sink) -> Result<(), RenderError> {
         let mut writer = Writer::new(sink, opts);
-        render_root(doc, &mut writer)
+        if doc.fmt == "html" {
+            return render_root(doc, &mut writer);
+        }
+        let projected = project_html(doc, opts)?;
+        render_root(&projected, &mut writer)
     }
+}
+
+struct HtmlRules;
+
+fn is_html_void(text: &str) -> bool {
+    is_void(&text.to_ascii_lowercase())
+}
+
+impl MarkupRules for HtmlRules {
+    fn elem_name(&self, name: &str, has_content: bool) -> (String, Option<String>) {
+        if is_html_void(name) && has_content {
+            ("entry".to_string(), Some(name.to_string()))
+        } else {
+            (name.to_string(), None)
+        }
+    }
+
+    fn key_element(&self, name: &str, has_content: bool) -> (String, Option<String>) {
+        if has_content && is_html_void(name) {
+            ("entry".to_string(), Some(name.to_string()))
+        } else {
+            project::element_name(name)
+        }
+    }
+
+    fn projected_name(&self, name: &str, has_content: bool) -> (String, Option<String>) {
+        if is_html_void(name) && has_content {
+            ("entry".to_string(), Some(name.to_string()))
+        } else {
+            project::element_name(name)
+        }
+    }
+}
+
+/// Project a foreign tree into an HTML document element shape.
+fn project_html(source: &Doc, opts: &RenderOpts) -> Result<Doc, RenderError> {
+    let rules = HtmlRules;
+    let mut builder = MarkupBuilder::new(source, "html", &rules);
+    let values = match source.node(source.root) {
+        Some(Node::Root { .. }) => {
+            let children: Vec<NodeId> = source
+                .children(source.root)
+                .iter()
+                .copied()
+                .filter(|&id| !project::is_markup_metadata(source, id))
+                .collect();
+            let content: Vec<NodeId> = children
+                .iter()
+                .copied()
+                .filter(|&id| !matches!(source.node(id), Some(Node::Comment { .. })))
+                .collect();
+            let all_pairs = !content.is_empty()
+                && content
+                    .iter()
+                    .all(|&id| matches!(source.node(id), Some(Node::Pair { .. })));
+            if all_pairs {
+                vec![source.root]
+            } else {
+                children
+            }
+        }
+        Some(_) => vec![source.root],
+        None => Vec::new(),
+    };
+    let direct_elem =
+        if values.len() == 1 && matches!(source.node(values[0]), Some(Node::Elem { .. })) {
+            Some(values[0])
+        } else {
+            None
+        };
+    let root_elem = if values.len() == 1 && direct_elem.is_none() {
+        project::elem_projection(source, values[0])
+    } else {
+        None
+    };
+    let root_tag = direct_elem
+        .and_then(|id| match source.node(id) {
+            Some(Node::Elem { name, .. }) => Some(project::key_text(source, *name)),
+            _ => None,
+        })
+        .or_else(|| root_elem.as_ref().map(|projected| projected.name.clone()));
+    let rebuild = if let Some(id) = direct_elem {
+        Some(builder.markup_elem(source, id)?)
+    } else if let Some(projected) = root_elem {
+        Some(builder.build_projected_elem(source, projected)?)
+    } else {
+        None
+    };
+    let start = builder.builder.out.src.len();
+    builder.builder.out.src.push_str("<!doctype html>");
+    let end = builder.builder.out.src.len();
+    let doctype = builder.builder.out.push(Node::Raw {
+        kind: TokKind::Decl,
+        span: Span::new(start, end),
+    });
+    let html_element = match &rebuild {
+        Some(element)
+            if root_tag
+                .as_deref()
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("html")) =>
+        {
+            *element
+        }
+        Some(element) => {
+            let head = builder.markup_element("head", None, Vec::new());
+            let body = builder.markup_element("body", None, vec![*element]);
+            builder.markup_element("html", None, vec![head, body])
+        }
+        None => {
+            let mut content = Vec::new();
+            for &child in &values {
+                builder.markup_content(source, child, None, &mut content)?;
+            }
+            let wrapper = builder.markup_element(&opts.root, None, content);
+            let head = builder.markup_element("head", None, Vec::new());
+            let body = builder.markup_element("body", None, vec![wrapper]);
+            builder.markup_element("html", None, vec![head, body])
+        }
+    };
+    let root = builder.root();
+    builder.push_child(root, doctype);
+    builder.push_child(root, html_element);
+    Ok(builder.into_doc())
 }
 
 const VOID: &[&str] = &[

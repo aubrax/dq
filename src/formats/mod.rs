@@ -1,7 +1,22 @@
-//! The format registry: one module per format, one entry in [`formats`].
+//! The format registry: one module per format, one `mod` line and one entry
+//! in [`formats`].
 //!
-//! Adding a format means writing its module and appending one reference to the
-//! `FORMATS` array; nothing else in the crate changes.
+//! Adding a format means writing its module (its [`Format`] implementation,
+//! its `render` projection and its option capabilities), adding the `mod` line
+//! and appending one reference to the `FORMATS` array; nothing else in the
+//! crate changes.
+//!
+//! # The `Format` seam
+//!
+//! A format exposes its identity (`name`, `aliases`, `extensions`), detection
+//! (`sniff`), the option groups it accepts ([`Format::options`] returning
+//! [`OptionSupport`]), parsing (`parse` with the shared [`Options`] /
+//! [`ParseOpts`]) and rendering (`render`). `render` accepts a tree from any
+//! source format: a native tree (`doc.fmt == self.name()`) renders directly,
+//! and a foreign tree is projected into the target's own shape per the table
+//! below, with the projection rules living in the format's own module.
+//! `dq convert` parses with the source format and calls the target's `render`;
+//! there is no target-name dispatch.
 //!
 //! # Conversion projections (`dq convert --to`)
 //!
@@ -56,6 +71,7 @@ pub mod html;
 pub mod ini;
 pub mod json;
 pub mod lexer;
+mod project;
 pub mod toml;
 pub mod xml;
 pub mod yaml;
@@ -89,12 +105,14 @@ impl Default for Sniff {
     }
 }
 
-/// Parser knobs shared by every format.
+/// Format knobs shared by parsing and rendering.
 ///
 /// Most formats ignore both fields. CSV/TSV reads [`Options::delim`] as the
-/// field separator (`None` means the format default, a comma) and
-/// [`Options::no_header`] to treat the first row as data instead of a header
-/// row. The command line exposes them as `--delim C` and `--no-header`.
+/// field separator on input and writes it on output (`None` means the format
+/// default, a comma) and [`Options::no_header`] to treat the first row as data
+/// instead of a header row and suppress the header when writing. The command
+/// line exposes them as `--delim C` and `--no-header`; [`crate::render::RenderOpts`]
+/// carries the same type for rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     /// Field separator for CSV/TSV; `None` uses the format default.
@@ -144,6 +162,8 @@ pub trait Format: Send + Sync {
 
     fn parse(&self, src: &str, opts: &ParseOpts) -> Result<Doc, ParseError>;
 
+    /// Render a document tree in this format. The tree may come from any
+    /// source format; foreign trees are projected per the module table.
     fn render(&self, doc: &Doc, opts: &RenderOpts, sink: &mut dyn Sink) -> Result<(), RenderError>;
 
     /// Token class of a node, for colouring and diagnostics.
@@ -159,11 +179,11 @@ static TOML: toml::Toml = toml::Toml;
 static YAML: yaml::Yaml = yaml::Yaml;
 static CSV: csv::Csv = csv::Csv;
 static INI: ini::Ini = ini::Ini;
-static FORMATS: [&'static dyn Format; 7] = [&JSON, &XML, &HTML, &TOML, &YAML, &CSV, &INI];
+static FORMATS: &[&'static dyn Format] = &[&JSON, &XML, &HTML, &TOML, &YAML, &CSV, &INI];
 
 /// Every registered format.
 pub fn formats() -> &'static [&'static dyn Format] {
-    &FORMATS
+    FORMATS
 }
 
 /// Look a format up by canonical name or alias.
@@ -192,7 +212,7 @@ pub fn detect(path: Option<&Path>, head: &[u8]) -> Option<&'static dyn Format> {
         return Some(format);
     }
     let mut best: Option<(&'static dyn Format, u8)> = None;
-    for &format in &FORMATS {
+    for &format in FORMATS {
         let score = format.sniff(head).confidence;
         if score > 0 && best.is_none_or(|(_, previous)| score > previous) {
             best = Some((format, score));
@@ -207,7 +227,7 @@ mod tests {
 
     #[test]
     fn registry_knows_every_format() {
-        assert_eq!(formats().len(), 7);
+        assert!(!formats().is_empty());
         assert_eq!(by_name("json").map(|format| format.name()), Some("json"));
         assert_eq!(by_name("JSON").map(|format| format.name()), Some("json"));
         assert_eq!(by_name("xml").map(|format| format.name()), Some("xml"));
@@ -217,6 +237,74 @@ mod tests {
         assert_eq!(by_name("yml").map(|format| format.name()), Some("yaml"));
         assert_eq!(by_name("csv").map(|format| format.name()), Some("csv"));
         assert_eq!(by_name("ini").map(|format| format.name()), Some("ini"));
+    }
+
+    #[test]
+    fn registry_identities_are_unique() {
+        use std::collections::HashSet;
+
+        let mut names = HashSet::new();
+        let mut aliases = HashSet::new();
+        let mut extensions = HashSet::new();
+        for format in formats() {
+            assert!(
+                names.insert(format.name()),
+                "duplicate format name '{}'",
+                format.name()
+            );
+            for &alias in format.aliases() {
+                assert!(aliases.insert(alias), "duplicate format alias '{alias}'");
+            }
+            for &extension in format.extensions() {
+                assert!(
+                    extensions.insert(extension),
+                    "duplicate extension '.{extension}'"
+                );
+            }
+        }
+        for format in formats() {
+            for &alias in format.aliases() {
+                assert!(
+                    !names.contains(alias),
+                    "alias '{alias}' collides with a format name"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_format_parses_its_own_golden() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for format in formats() {
+            let name = format.name();
+            let path = root
+                .join("tests/golden")
+                .join(name)
+                .join("input")
+                .join(format!("sample.{name}"));
+            let src = std::fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+            format
+                .parse(&src, &ParseOpts::default())
+                .unwrap_or_else(|err| panic!("{name} failed to parse {}: {err}", path.display()));
+        }
+    }
+
+    #[test]
+    fn option_support_is_opt_in() {
+        let csv = by_name("csv").expect("csv").options();
+        assert!(csv.delim && csv.no_header && !csv.root);
+        for name in ["xml", "html"] {
+            let support = by_name(name).expect(name).options();
+            assert!(
+                support.root && !support.delim && !support.no_header,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            by_name("json").expect("json").options(),
+            OptionSupport::default()
+        );
     }
 
     #[test]

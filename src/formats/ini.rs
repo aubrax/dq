@@ -32,11 +32,14 @@
 
 use std::collections::HashMap;
 
-use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
+use crate::core::doc::{
+    Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind, scalar_text as canonical_scalar,
+};
 use crate::core::error::{ParseError, RenderError, line_col};
 use crate::core::sink::Sink;
-use crate::formats::lexer::split_lines;
-use crate::formats::{Format, Options, Sniff, json};
+use crate::formats::lexer::{MAX_DEPTH, split_lines};
+use crate::formats::project::{self, Builder};
+use crate::formats::{Format, Options, Sniff};
 use crate::render::{RenderOpts, Style};
 
 /// The INI format.
@@ -61,7 +64,149 @@ impl Format for Ini {
     }
 
     fn render(&self, doc: &Doc, opts: &RenderOpts, sink: &mut dyn Sink) -> Result<(), RenderError> {
-        render_ini(doc, opts, sink)
+        if doc.fmt == "ini" {
+            return render_ini(doc, opts, sink);
+        }
+        let projected = project_ini(doc)?;
+        render_ini(&projected, opts, sink)
+    }
+}
+
+/// Project a foreign tree into INI's map-of-pairs shape.
+fn project_ini(source: &Doc) -> Result<Doc, RenderError> {
+    let mut builder = Builder::new(source, "ini");
+    let Some(map) = root_map(source) else {
+        return Err(RenderError::new("INI document root must be a map"));
+    };
+    let mut path = Vec::new();
+    let map = builder.project_ini_map(source, map, true, &mut path)?;
+    builder.out.root = map;
+    Ok(builder.into_doc())
+}
+
+/// The node that acts as a map at the document root: a `Map`, or a `Root` whose
+/// children are pairs (INI) or a single `Map` (JSON/YAML/TOML documents).
+fn root_map(src: &Doc) -> Option<NodeId> {
+    match src.node(src.root)? {
+        Node::Map { .. } => Some(src.root),
+        Node::Root { .. } => {
+            let values: Vec<NodeId> = src
+                .children(src.root)
+                .iter()
+                .copied()
+                .filter(|&id| !project::is_root_metadata(src, id))
+                .collect();
+            if values.len() == 1 && matches!(src.node(values[0]), Some(Node::Map { .. })) {
+                Some(values[0])
+            } else if !values.is_empty()
+                && values
+                    .iter()
+                    .all(|&id| matches!(src.node(id), Some(Node::Pair { .. })))
+            {
+                Some(src.root)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+impl Builder {
+    fn project_ini_map(
+        &mut self,
+        src: &Doc,
+        map: NodeId,
+        top: bool,
+        path: &mut Vec<String>,
+    ) -> Result<NodeId, RenderError> {
+        let mut children = Vec::new();
+        for &child in src.children(map) {
+            match src.node(child) {
+                Some(Node::Comment { .. }) => children.push(self.copy_leaf(src, child)),
+                Some(Node::Pair { key, value }) => {
+                    let name = project::key_text(src, *key);
+                    path.push(name.clone());
+                    let value = self.project_ini_value(src, *value, top, path)?;
+                    path.pop();
+                    let key = self.synth(&name);
+                    children.push(self.pair(key, value));
+                }
+                _ => {
+                    return Err(RenderError::new(format!(
+                        "INI cannot express a {} at '{}'",
+                        project::kind_name(src, child),
+                        project::path_string(path)
+                    )));
+                }
+            }
+        }
+        Ok(self.map_of(children))
+    }
+
+    fn project_ini_value(
+        &mut self,
+        src: &Doc,
+        id: NodeId,
+        top: bool,
+        path: &mut Vec<String>,
+    ) -> Result<NodeId, RenderError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(project::nested_too_deeply());
+        }
+        self.depth += 1;
+        let result = self.project_ini_value_inner(src, id, top, path);
+        self.depth -= 1;
+        result
+    }
+
+    fn project_ini_value_inner(
+        &mut self,
+        src: &Doc,
+        id: NodeId,
+        top: bool,
+        path: &mut Vec<String>,
+    ) -> Result<NodeId, RenderError> {
+        let at = project::path_string(path);
+        match src
+            .node(id)
+            .ok_or_else(|| RenderError::new("node is outside the document"))?
+        {
+            Node::Scalar {
+                kind: ScalarKind::Null,
+                ..
+            } => Err(RenderError::new(format!(
+                "INI cannot express a null value at '{at}'"
+            ))),
+            Node::Scalar { .. } => Ok(self.copy_leaf(src, id)),
+            Node::Raw { span, .. } => {
+                if src.fmt == "ini" {
+                    Ok(self.copy_leaf(src, id))
+                } else {
+                    let text = project::raw_text(src, *span).to_string();
+                    Ok(self.synth(&text))
+                }
+            }
+            Node::Map { children } if top && !children.is_empty() => {
+                self.project_ini_map(src, id, false, path)
+            }
+            Node::Map { .. } => Err(RenderError::new(format!(
+                "INI cannot express a nested section at '{at}'"
+            ))),
+            Node::Seq { .. } => Err(RenderError::new(format!(
+                "INI cannot express a sequence at '{at}'"
+            ))),
+            Node::Elem { .. } => Err(RenderError::new(format!(
+                "INI cannot express an element node at '{at}'"
+            ))),
+            Node::Comment { .. } => Err(RenderError::new(format!(
+                "INI cannot render a comment as a value at '{at}'"
+            ))),
+            Node::Pair { .. } | Node::Root { .. } => Err(RenderError::new(format!(
+                "INI cannot render a {} as a value at '{at}'",
+                project::kind_name(src, id)
+            ))),
+        }
     }
 }
 
@@ -521,7 +666,7 @@ fn value_text(doc: &Doc, id: NodeId) -> Result<String, RenderError> {
 
 fn scalar_text(doc: &Doc, id: NodeId) -> Result<String, RenderError> {
     match doc.node(id) {
-        Some(Node::Scalar { .. }) => Ok(json::scalar_text(doc, id)?.into_owned()),
+        Some(Node::Scalar { .. }) => Ok(canonical_scalar(doc, id)?.into_owned()),
         Some(Node::Raw { span, .. }) => Ok(doc.slice(*span).to_string()),
         Some(_) => Err(RenderError::new("INI keys and values must be scalars")),
         None => Err(RenderError::new("INI node is outside the document")),

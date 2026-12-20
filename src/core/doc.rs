@@ -9,6 +9,7 @@ use std::cell::OnceCell;
 use std::fmt;
 
 use super::traverse::Roles;
+use crate::core::error::RenderError;
 
 /// Index into [`Doc::arena`].
 pub type NodeId = u32;
@@ -78,6 +79,107 @@ pub enum Lit {
     /// A token the format did not interpret (a TOML date-time, say). It is
     /// compared and printed by its source spelling.
     Raw(Box<str>),
+}
+
+/// The format-neutral canonical text of a scalar: decoded text for `Str`,
+/// canonical `true`/`false` for `Bool`, `null` for `Null`, a decimal integer
+/// for `Int`, a shortest round-trip float for `Float`, and raw text for `Raw`.
+/// A number keeps its source spelling when that spelling is already a plain
+/// decimal literal of the same value (`1e3`, `-0`); otherwise it prints
+/// canonically (`0x1f` -> `31`, `1_000` -> `1000`).
+pub fn scalar_text<'a>(doc: &'a Doc, id: NodeId) -> Result<Cow<'a, str>, RenderError> {
+    let Some(Node::Scalar { span, lit, .. }) = doc.node(id) else {
+        return Err(RenderError::new("expected a scalar node"));
+    };
+    Ok(match lit {
+        Lit::Str(text) | Lit::Raw(text) => Cow::Borrowed(text),
+        Lit::Bool(value) => Cow::Borrowed(if *value { "true" } else { "false" }),
+        Lit::Null => Cow::Borrowed("null"),
+        Lit::Int(value) => {
+            let source = doc.slice(*span);
+            if decimal_int(source) && source.parse::<i64>() == Ok(*value) {
+                Cow::Borrowed(source)
+            } else {
+                Cow::Owned(value.to_string())
+            }
+        }
+        Lit::Float(value) => {
+            let source = doc.slice(*span);
+            if decimal_number(source) && source.parse::<f64>().ok() == Some(*value) {
+                Cow::Borrowed(source)
+            } else {
+                Cow::Owned(format_float(*value))
+            }
+        }
+    })
+}
+
+/// Whether `text` is a plain decimal integer literal (`-?(0|[1-9][0-9]*)`).
+fn decimal_int(text: &str) -> bool {
+    let body = text.strip_prefix('-').unwrap_or(text);
+    match body.as_bytes().first() {
+        Some(b'0') => body.len() == 1,
+        Some(b'1'..=b'9') => body.bytes().all(|byte| byte.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+/// Whether `text` is a plain decimal number literal (JSON number grammar).
+fn decimal_number(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = usize::from(bytes.first() == Some(&b'-'));
+    match bytes.get(index) {
+        Some(b'0') => index += 1,
+        Some(b'1'..=b'9') => {
+            index += 1;
+            while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                index += 1;
+            }
+        }
+        _ => return false,
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        if !bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        if !bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+    }
+    index == bytes.len()
+}
+
+/// A canonical `Float` spelling that parses back to the same value. A whole
+/// value keeps a `.0` so it still reads as a float; `inf`/`NaN` use the
+/// spellings Rust's float parser accepts.
+pub fn format_float(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
+    if value == f64::INFINITY {
+        return "inf".to_string();
+    }
+    if value == f64::NEG_INFINITY {
+        return "-inf".to_string();
+    }
+    let mut text = value.to_string();
+    if !text.contains(['.', 'e', 'E']) {
+        text.push_str(".0");
+    }
+    text
 }
 
 /// Token classes a format can report for colouring and diagnostics.
@@ -182,6 +284,8 @@ pub enum Node {
 pub struct Doc {
     pub src: String,
     pub root: NodeId,
+    /// Canonical name of the format that produced this tree; renderers use it
+    /// to tell a native tree from a foreign one that needs projection.
     pub fmt: &'static str,
     pub arena: Vec<Node>,
     /// Structural roles, derived by one walk on first use.

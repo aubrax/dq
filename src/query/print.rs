@@ -24,7 +24,7 @@
 //! The element projection is the bridge to HTML and XML: their query results
 //! print as the JSON shape above until those formats get a native renderer.
 
-use crate::core::doc::{Doc, Node, NodeId};
+use crate::core::doc::{Doc, Node, NodeId, scalar_text};
 use crate::core::error::RenderError;
 use crate::core::sink::Sink;
 use crate::formats::json;
@@ -48,7 +48,7 @@ pub fn write_result(
     if raw && let Some(Node::Scalar { .. }) = doc.node(id) {
         // The same literal projection as JSON, minus the quotes: this keeps an
         // implicit null (empty source span) printing as `null`.
-        sink.text(&json::scalar_text(doc, id)?);
+        sink.text(&scalar_text(doc, id)?);
         return Ok(());
     }
     json::render_node(doc, id, &minified(), sink)

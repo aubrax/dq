@@ -5,13 +5,14 @@
 //! trailing garbage) and records a span for every leaf. Duplicate object keys
 //! and document order are preserved.
 
-use std::borrow::Cow;
-
-use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
+use crate::core::doc::{
+    Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind, format_float, scalar_text,
+};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
 use crate::core::traverse::Roles;
 use crate::formats::lexer::MAX_DEPTH;
+use crate::formats::project::{self, Builder};
 use crate::formats::{Format, ParseOpts, Sniff};
 use crate::render::{self, RenderOpts, Writer};
 
@@ -37,8 +38,21 @@ impl Format for Json {
     }
 
     fn render(&self, doc: &Doc, opts: &RenderOpts, sink: &mut dyn Sink) -> Result<(), RenderError> {
-        render_node(doc, doc.root, opts, sink)
+        if doc.fmt == "json" {
+            return render_node(doc, doc.root, opts, sink);
+        }
+        let projected = project_json(doc)?;
+        render_node(&projected, projected.root, opts, sink)
     }
+}
+
+/// Project a foreign tree into the JSON value shape.
+fn project_json(source: &Doc) -> Result<Doc, RenderError> {
+    let mut builder = Builder::new(source, "json");
+    let value = builder.project_value(source, source.root, false)?;
+    let root = builder.out.root;
+    builder.out.push_child(root, value);
+    Ok(builder.into_doc())
 }
 
 fn sniff_json(head: &[u8]) -> Sniff {
@@ -145,7 +159,15 @@ fn write_node(
             "map child is not a pair",
             depth,
         ),
-        Node::Scalar { kind, .. } => {
+        Node::Scalar { kind, lit, .. } => {
+            if let Lit::Float(value) = lit
+                && !value.is_finite()
+            {
+                return Err(RenderError::new(format!(
+                    "non-finite float {} has no JSON representation",
+                    format_float(*value)
+                )));
+            }
             let text = scalar_text(doc, id)?;
             // A string is quoted; every other kind is already a JSON literal,
             // and must not depend on a source span (an implicit YAML null has
@@ -158,8 +180,12 @@ fn write_node(
             Ok(())
         }
         Node::Raw { span, .. } => {
-            // The projection table: a raw token is a JSON string of its text.
-            writer.tok(TokKind::Str, &render::quote_str(doc.slice(*span)));
+            // The projection table: a raw token is a JSON string of its decoded
+            // text.
+            writer.tok(
+                TokKind::Str,
+                &render::quote_str(project::raw_text(doc, *span)),
+            );
             Ok(())
         }
         Node::Comment { .. } => Ok(()),
@@ -285,114 +311,6 @@ fn write_members(
     }
     writer.tok(TokKind::Punct, "}");
     Ok(())
-}
-
-/// The literal a scalar projects to, without string quoting: decoded text for
-/// `Str`, canonical `true`/`false` for `Bool`, `null` for `Null`, and a value
-/// derived from `lit` for numbers. A number keeps its source spelling only when
-/// that spelling is already a JSON literal of the same value (`1e3`, `-0`);
-/// otherwise it prints canonically (`0x1f` -> `31`, `1_000` -> `1000`).
-pub fn scalar_text<'a>(doc: &'a Doc, id: NodeId) -> Result<Cow<'a, str>, RenderError> {
-    let Some(Node::Scalar { span, lit, .. }) = doc.node(id) else {
-        return Err(RenderError::new("expected a scalar node"));
-    };
-    Ok(match lit {
-        Lit::Str(text) | Lit::Raw(text) => Cow::Borrowed(text),
-        Lit::Bool(value) => Cow::Borrowed(if *value { "true" } else { "false" }),
-        Lit::Null => Cow::Borrowed("null"),
-        Lit::Int(value) => {
-            let source = doc.slice(*span);
-            if json_int(source) && source.parse::<i64>() == Ok(*value) {
-                Cow::Borrowed(source)
-            } else {
-                Cow::Owned(value.to_string())
-            }
-        }
-        Lit::Float(value) => {
-            // JSON has no `inf`/`nan`; such a value is a render error, never
-            // invalid output. YAML/TOML keep their native spelling.
-            if !value.is_finite() {
-                return Err(RenderError::new(format!(
-                    "non-finite float {} has no JSON representation",
-                    format_float(*value)
-                )));
-            }
-            let source = doc.slice(*span);
-            if json_number(source) && source.parse::<f64>().ok() == Some(*value) {
-                Cow::Borrowed(source)
-            } else {
-                Cow::Owned(format_float(*value))
-            }
-        }
-    })
-}
-
-/// Whether `text` is a JSON integer literal (`-?(0|[1-9][0-9]*)`).
-fn json_int(text: &str) -> bool {
-    let body = text.strip_prefix('-').unwrap_or(text);
-    match body.as_bytes().first() {
-        Some(b'0') => body.len() == 1,
-        Some(b'1'..=b'9') => body.bytes().all(|byte| byte.is_ascii_digit()),
-        _ => false,
-    }
-}
-
-/// Whether `text` is a JSON number literal (RFC 8259 grammar).
-fn json_number(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut index = usize::from(bytes.first() == Some(&b'-'));
-    match bytes.get(index) {
-        Some(b'0') => index += 1,
-        Some(b'1'..=b'9') => {
-            index += 1;
-            while bytes.get(index).is_some_and(u8::is_ascii_digit) {
-                index += 1;
-            }
-        }
-        _ => return false,
-    }
-    if bytes.get(index) == Some(&b'.') {
-        index += 1;
-        if !bytes.get(index).is_some_and(u8::is_ascii_digit) {
-            return false;
-        }
-        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
-            index += 1;
-        }
-    }
-    if matches!(bytes.get(index), Some(b'e' | b'E')) {
-        index += 1;
-        if matches!(bytes.get(index), Some(b'+' | b'-')) {
-            index += 1;
-        }
-        if !bytes.get(index).is_some_and(u8::is_ascii_digit) {
-            return false;
-        }
-        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
-            index += 1;
-        }
-    }
-    index == bytes.len()
-}
-
-/// A canonical `Float` spelling that parses back to the same value. A whole
-/// value keeps a `.0` so it still reads as a float; `inf`/`NaN` use the spellings
-/// Rust's float parser accepts.
-fn format_float(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value == f64::INFINITY {
-        return "inf".to_string();
-    }
-    if value == f64::NEG_INFINITY {
-        return "-inf".to_string();
-    }
-    let mut text = value.to_string();
-    if !text.contains(['.', 'e', 'E']) {
-        text.push_str(".0");
-    }
-    text
 }
 
 fn scalar_token(kind: ScalarKind) -> TokKind {

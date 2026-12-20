@@ -4,11 +4,12 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 
 use crate::core::doc::Doc;
-use crate::core::sink::{AnsiSink, PlainSink, Sink};
+use crate::core::sink::{PlainSink, Sink};
 use crate::core::traverse;
-use crate::formats::convert::{self, ConvertOpts};
+use crate::formats::convert;
 use crate::formats::{self, Format, Options};
 use crate::query::{self, print};
+use crate::render::ansi::AnsiSink;
 use crate::render::{RenderOpts, Style, theme};
 
 pub const EXIT_OK: i32 = 0;
@@ -558,18 +559,17 @@ fn cmd_convert(args: &[String]) -> i32 {
         if render_options.delim.is_none() && target.options().delim && has_extension(input, "tsv") {
             render_options.delim = Some(b'\t');
         }
-        let convert_opts = ConvertOpts {
+        let render_opts = RenderOpts {
             style,
+            options: render_options,
             root: root.clone(),
-            delim: render_options.delim,
-            no_header: render_options.no_header,
         };
         let mut plain = PlainSink::new();
         let rendered = if color {
             let mut sink = AnsiSink::new(&mut plain, &theme::DEFAULT);
-            convert::convert(target, &doc, &convert_opts, &mut sink)
+            convert::convert(target, &doc, &render_opts, &mut sink)
         } else {
-            convert::convert(target, &doc, &convert_opts, &mut plain)
+            convert::convert(target, &doc, &render_opts, &mut plain)
         };
         if let Err(err) = rendered {
             eprintln!("dq: {}: {err}", label_for(input));

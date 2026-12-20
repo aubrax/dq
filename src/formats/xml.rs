@@ -25,6 +25,7 @@ use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
 use crate::formats::lexer::MAX_DEPTH;
+use crate::formats::project::{self, MarkupBuilder, MarkupRules};
 use crate::formats::{Format, OptionSupport, ParseOpts, Sniff};
 use crate::render::{RenderOpts, Writer};
 
@@ -59,8 +60,108 @@ impl Format for Xml {
 
     fn render(&self, doc: &Doc, opts: &RenderOpts, sink: &mut dyn Sink) -> Result<(), RenderError> {
         let mut writer = Writer::new(sink, opts);
-        render_root(doc, &mut writer)
+        if doc.fmt == "xml" {
+            return render_root(doc, &mut writer);
+        }
+        let projected = project_xml(doc, opts)?;
+        render_root(&projected, &mut writer)
     }
+}
+
+struct XmlRules;
+
+impl MarkupRules for XmlRules {
+    fn elem_name(&self, name: &str, _has_content: bool) -> (String, Option<String>) {
+        (name.to_string(), None)
+    }
+
+    fn key_element(&self, name: &str, _has_content: bool) -> (String, Option<String>) {
+        project::element_name(name)
+    }
+
+    fn projected_name(&self, name: &str, _has_content: bool) -> (String, Option<String>) {
+        project::element_name(name)
+    }
+
+    fn check_raw(&self, text: &str) -> Result<(), RenderError> {
+        if text.chars().any(|ch| !is_xml_char(ch)) {
+            Err(RenderError::new(
+                "XML cannot represent a control character in a raw token",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn is_xml_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r')
+        || ('\u{20}'..='\u{D7FF}').contains(&ch)
+        || ('\u{E000}'..='\u{FFFD}').contains(&ch)
+        || ('\u{10000}'..='\u{10FFFF}').contains(&ch)
+}
+
+/// Project a foreign tree into XML's element shape.
+fn project_xml(source: &Doc, opts: &RenderOpts) -> Result<Doc, RenderError> {
+    let rules = XmlRules;
+    let mut builder = MarkupBuilder::new(source, "xml", &rules);
+    let values = match source.node(source.root) {
+        Some(Node::Root { .. }) => {
+            let children: Vec<NodeId> = source
+                .children(source.root)
+                .iter()
+                .copied()
+                .filter(|&id| !project::is_markup_metadata(source, id))
+                .collect();
+            let content: Vec<NodeId> = children
+                .iter()
+                .copied()
+                .filter(|&id| !matches!(source.node(id), Some(Node::Comment { .. })))
+                .collect();
+            let all_pairs = !content.is_empty()
+                && content
+                    .iter()
+                    .all(|&id| matches!(source.node(id), Some(Node::Pair { .. })));
+            if all_pairs {
+                vec![source.root]
+            } else {
+                children
+            }
+        }
+        Some(_) => vec![source.root],
+        None => Vec::new(),
+    };
+    let direct_elem =
+        if values.len() == 1 && matches!(source.node(values[0]), Some(Node::Elem { .. })) {
+            Some(values[0])
+        } else {
+            None
+        };
+    let root_elem = if values.len() == 1 && direct_elem.is_none() {
+        project::elem_projection(source, values[0])
+    } else {
+        None
+    };
+    let rebuild = if let Some(id) = direct_elem {
+        Some(builder.markup_elem(source, id)?)
+    } else if let Some(projected) = root_elem {
+        Some(builder.build_projected_elem(source, projected)?)
+    } else {
+        None
+    };
+    let element = match rebuild {
+        Some(element) => element,
+        None => {
+            let mut content = Vec::new();
+            for &child in &values {
+                builder.markup_content(source, child, None, &mut content)?;
+            }
+            builder.markup_element(&opts.root, None, content)
+        }
+    };
+    let root = builder.root();
+    builder.push_child(root, element);
+    Ok(builder.into_doc())
 }
 
 fn sniff_xml(head: &[u8]) -> Sniff {
