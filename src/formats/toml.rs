@@ -40,11 +40,9 @@ use std::fmt::Write as _;
 use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
+use crate::formats::lexer::MAX_DEPTH;
 use crate::formats::{Format, ParseOpts, Sniff};
 use crate::render::{RenderOpts, Style};
-
-/// Nesting limit, so a pathological document cannot overflow the stack.
-const MAX_DEPTH: usize = 128;
 
 /// Arrays wider than this in pretty mode are broken one item per line.
 const INLINE_WIDTH: usize = 80;
@@ -999,7 +997,7 @@ fn parse_value(
     depth: usize,
 ) -> Result<NodeId, ParseError> {
     if depth > MAX_DEPTH {
-        return Err(parser.err_here("document nests too deeply"));
+        return Err(parser.err_here(format!("document nests too deeply (limit {MAX_DEPTH})")));
     }
     match parser.peek() {
         Some(b'"') => {
@@ -1435,6 +1433,7 @@ struct Out<'a> {
     pretty: bool,
     indent: usize,
     depth: usize,
+    nest: usize,
     wrote: bool,
 }
 
@@ -1449,6 +1448,7 @@ impl<'a> Out<'a> {
             pretty,
             indent,
             depth: 0,
+            nest: 0,
             wrote: false,
         }
     }
@@ -1505,6 +1505,11 @@ fn render_body(
     path: &mut Vec<String>,
     out: &mut Out<'_>,
 ) -> Result<(), RenderError> {
+    if path.len() > MAX_DEPTH {
+        return Err(RenderError::new(format!(
+            "document nested too deeply (limit {MAX_DEPTH})"
+        )));
+    }
     let mut entries = Vec::new();
     let mut tables = Vec::new();
     for &child in children {
@@ -1651,6 +1656,18 @@ fn write_path(out: &mut Out<'_>, path: &[String], array: bool) {
 }
 
 fn render_value(doc: &Doc, id: NodeId, out: &mut Out<'_>) -> Result<(), RenderError> {
+    if out.nest >= MAX_DEPTH {
+        return Err(RenderError::new(format!(
+            "document nested too deeply (limit {MAX_DEPTH})"
+        )));
+    }
+    out.nest += 1;
+    let result = render_value_inner(doc, id, out);
+    out.nest -= 1;
+    result
+}
+
+fn render_value_inner(doc: &Doc, id: NodeId, out: &mut Out<'_>) -> Result<(), RenderError> {
     match doc.node(id) {
         Some(Node::Scalar {
             kind: ScalarKind::Str,

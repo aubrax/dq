@@ -12,6 +12,7 @@ use crate::core::error::RenderError;
 use crate::core::sink::Sink;
 use crate::formats::Format;
 use crate::formats::json;
+use crate::formats::lexer::MAX_DEPTH;
 use crate::render::{RenderOpts, Style};
 
 /// Knobs for a conversion.
@@ -71,13 +72,18 @@ fn render_opts(opts: &ConvertOpts) -> RenderOpts {
 struct Builder {
     out: Doc,
     html: bool,
+    depth: usize,
 }
 
 impl Builder {
     fn new(src: &Doc, fmt: &'static str) -> Self {
         let mut out = Doc::new(fmt);
         out.src.push_str(&src.src);
-        Self { out, html: false }
+        Self {
+            out,
+            html: false,
+            depth: 0,
+        }
     }
 
     fn new_markup(src: &Doc, fmt: &'static str, html: bool) -> Self {
@@ -224,8 +230,27 @@ fn render_yaml(
 }
 
 /// JSON and YAML share one shape; only comment handling differs.
+fn nested_too_deeply() -> RenderError {
+    RenderError::new(format!("document nested too deeply (limit {MAX_DEPTH})"))
+}
+
 impl Builder {
     fn project_value(
+        &mut self,
+        src: &Doc,
+        id: NodeId,
+        keep_comments: bool,
+    ) -> Result<NodeId, RenderError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(nested_too_deeply());
+        }
+        self.depth += 1;
+        let result = self.project_value_inner(src, id, keep_comments);
+        self.depth -= 1;
+        result
+    }
+
+    fn project_value_inner(
         &mut self,
         src: &Doc,
         id: NodeId,
@@ -468,6 +493,21 @@ impl Builder {
         id: NodeId,
         path: &mut Vec<String>,
     ) -> Result<NodeId, RenderError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(nested_too_deeply());
+        }
+        self.depth += 1;
+        let result = self.project_toml_value_inner(src, id, path);
+        self.depth -= 1;
+        result
+    }
+
+    fn project_toml_value_inner(
+        &mut self,
+        src: &Doc,
+        id: NodeId,
+        path: &mut Vec<String>,
+    ) -> Result<NodeId, RenderError> {
         let at = path_string(path);
         match src
             .node(id)
@@ -617,6 +657,22 @@ impl Builder {
     }
 
     fn project_ini_value(
+        &mut self,
+        src: &Doc,
+        id: NodeId,
+        top: bool,
+        path: &mut Vec<String>,
+    ) -> Result<NodeId, RenderError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(nested_too_deeply());
+        }
+        self.depth += 1;
+        let result = self.project_ini_value_inner(src, id, top, path);
+        self.depth -= 1;
+        result
+    }
+
+    fn project_ini_value_inner(
         &mut self,
         src: &Doc,
         id: NodeId,
@@ -913,14 +969,27 @@ fn render_markup(
         Some(_) => vec![source.root],
         None => Vec::new(),
     };
-    let root_elem = if values.len() == 1 {
+    let direct_elem =
+        if values.len() == 1 && matches!(source.node(values[0]), Some(Node::Elem { .. })) {
+            Some(values[0])
+        } else {
+            None
+        };
+    let root_elem = if values.len() == 1 && direct_elem.is_none() {
         elem_projection(source, values[0])
     } else {
         None
     };
-    let root_tag = root_elem.as_ref().map(|projected| projected.name.clone());
+    let root_tag = direct_elem
+        .and_then(|id| match source.node(id) {
+            Some(Node::Elem { name, .. }) => Some(key_text(source, *name)),
+            _ => None,
+        })
+        .or_else(|| root_elem.as_ref().map(|projected| projected.name.clone()));
     let root = builder.out.root;
-    let rebuild = if let Some(projected) = root_elem {
+    let rebuild = if let Some(id) = direct_elem {
+        Some(builder.markup_elem(source, id)?)
+    } else if let Some(projected) = root_elem {
         Some(builder.build_projected_elem(source, projected)?)
     } else {
         None
@@ -984,6 +1053,22 @@ impl Builder {
         parent: Option<&str>,
         out: &mut Vec<NodeId>,
     ) -> Result<(), RenderError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(nested_too_deeply());
+        }
+        self.depth += 1;
+        let result = self.markup_content_inner(src, id, parent, out);
+        self.depth -= 1;
+        result
+    }
+
+    fn markup_content_inner(
+        &mut self,
+        src: &Doc,
+        id: NodeId,
+        parent: Option<&str>,
+        out: &mut Vec<NodeId>,
+    ) -> Result<(), RenderError> {
         match src
             .node(id)
             .ok_or_else(|| RenderError::new("node is outside the document"))?
@@ -1026,10 +1111,7 @@ impl Builder {
                 self.markup_seq(src, id, parent.unwrap_or("item"), None, out)?;
             }
             Node::Scalar { .. } => out.push(self.copy_leaf(src, id)),
-            Node::Raw { span, .. } => {
-                let text = src.slice(*span).to_string();
-                out.push(self.synth(&text));
-            }
+            Node::Raw { .. } => out.push(self.copy_leaf(src, id)),
             Node::Comment { .. } => out.push(self.copy_leaf(src, id)),
             Node::Elem { .. } => out.push(self.markup_elem(src, id)?),
             Node::Pair { .. } => return Err(RenderError::new("cannot render a bare pair")),

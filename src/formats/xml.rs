@@ -24,11 +24,9 @@
 use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
+use crate::formats::lexer::MAX_DEPTH;
 use crate::formats::{Format, ParseOpts, Sniff};
 use crate::render::{RenderOpts, Writer};
-
-/// Nesting limit, so a pathological document cannot overflow the stack.
-const MAX_DEPTH: usize = 256;
 
 /// The XML format.
 #[derive(Clone, Copy, Debug, Default)]
@@ -79,6 +77,14 @@ fn decode_entities(text: &str, base: usize, strict: bool) -> Result<String, (usi
     let mut out = String::with_capacity(text.len());
     let mut chars = text.char_indices().peekable();
     while let Some((offset, ch)) = chars.next() {
+        if ch == '\r' {
+            // XML 1.0 §2.11: CRLF and a lone CR normalise to LF.
+            out.push('\n');
+            if matches!(chars.peek(), Some(&(_, '\n'))) {
+                chars.next();
+            }
+            continue;
+        }
         if ch != '&' {
             out.push(ch);
             continue;
@@ -266,9 +272,10 @@ fn is_name_char(byte: u8) -> bool {
 }
 
 fn parse_xml(input: &str) -> Result<Doc, ParseError> {
-    let mut parser = Parser::new(input);
+    let src = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let mut parser = Parser::new(src);
     let mut doc = Doc::new("xml");
-    doc.src.push_str(input);
+    doc.src.push_str(src);
 
     let mut children = Vec::new();
     let mut seen_root = false;
@@ -347,7 +354,7 @@ fn parse_element(
     depth: usize,
 ) -> Result<NodeId, ParseError> {
     if depth > MAX_DEPTH {
-        return Err(parser.err_here("document nests too deeply"));
+        return Err(parser.err_here(format!("document nests too deeply (limit {MAX_DEPTH})")));
     }
     let open = parser.pos;
     parser.bump(); // '<'
@@ -528,19 +535,29 @@ fn render_root(doc: &Doc, writer: &mut Writer<'_>) -> Result<(), RenderError> {
         if index > 0 {
             writer.nl();
         }
-        render_node(doc, child, writer)?;
+        render_node(doc, child, writer, 0)?;
     }
     Ok(())
 }
 
-fn render_node(doc: &Doc, id: NodeId, writer: &mut Writer<'_>) -> Result<(), RenderError> {
+fn render_node(
+    doc: &Doc,
+    id: NodeId,
+    writer: &mut Writer<'_>,
+    depth: usize,
+) -> Result<(), RenderError> {
+    if depth > MAX_DEPTH {
+        return Err(RenderError::new(format!(
+            "document nests too deeply (limit {MAX_DEPTH})"
+        )));
+    }
     match doc
         .node(id)
         .ok_or_else(|| RenderError::new("node is outside the document"))?
     {
         Node::Root { .. } | Node::Map { .. } | Node::Seq { .. } => {
             for &child in doc.children(id) {
-                render_node(doc, child, writer)?;
+                render_node(doc, child, writer, depth)?;
             }
             Ok(())
         }
@@ -569,7 +586,7 @@ fn render_node(doc: &Doc, id: NodeId, writer: &mut Writer<'_>) -> Result<(), Ren
                 return Ok(());
             }
             writer.tok(TokKind::Punct, ">");
-            render_children(doc, name_text, children, writer)?;
+            render_children(doc, name_text, children, writer, depth)?;
             writer.tok(TokKind::Punct, "</");
             writer.tok(TokKind::Tag, name_text);
             writer.tok(TokKind::Punct, ">");
@@ -604,6 +621,7 @@ fn render_children(
     name: &str,
     children: &[NodeId],
     writer: &mut Writer<'_>,
+    depth: usize,
 ) -> Result<(), RenderError> {
     let inline = name == "pre"
         || children.iter().any(|&child| {
@@ -614,14 +632,14 @@ fn render_children(
         });
     if inline || children.is_empty() {
         for &child in children {
-            render_node(doc, child, writer)?;
+            render_node(doc, child, writer, depth + 1)?;
         }
         return Ok(());
     }
     writer.enter();
     for &child in children {
         writer.nl();
-        render_node(doc, child, writer)?;
+        render_node(doc, child, writer, depth + 1)?;
     }
     writer.leave();
     writer.nl();
@@ -820,5 +838,17 @@ mod tests {
             );
             assert_eq!((err.line, err.col), (line, col), "{text:?} -> {err}");
         }
+    }
+
+    #[test]
+    fn strips_a_leading_bom() {
+        let doc = parse("\u{feff}<r><a>1</a></r>");
+        assert_eq!(render(&doc, Style::Minify), "<r><a>1</a></r>");
+    }
+
+    #[test]
+    fn normalises_cr_and_crlf_in_text_and_attributes() {
+        let doc = parse("<a x=\"1\r\n2\r3\">t\r\n4\r5</a>");
+        assert_eq!(render(&doc, Style::Minify), "<a x=\"1\n2\n3\">t\n4\n5</a>");
     }
 }

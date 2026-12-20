@@ -32,11 +32,9 @@ use std::fmt::Write as _;
 use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
+use crate::formats::lexer::{MAX_DEPTH, split_lines};
 use crate::formats::{Format, ParseOpts, Sniff};
 use crate::render::{RenderOpts, Style};
-
-/// Nesting limit, so a pathological document cannot overflow the stack.
-const MAX_DEPTH: usize = 128;
 
 /// The YAML format.
 #[derive(Clone, Copy, Debug, Default)]
@@ -122,6 +120,13 @@ fn key_shaped(line: &[u8]) -> bool {
 
 fn parse_yaml(input: &str) -> Result<Doc, ParseError> {
     let src = input.strip_prefix('\u{feff}').unwrap_or(input);
+    if let Some(offset) = src.find('\0') {
+        return Err(ParseError::new(
+            src,
+            Span::new(offset, offset + 1),
+            "NUL character is not allowed in a scalar",
+        ));
+    }
     let lines = build_lines(src)?;
     let mut doc = Doc::new("yaml");
     doc.src = src.to_string();
@@ -147,16 +152,9 @@ struct Line {
 fn build_lines(src: &str) -> Result<Vec<Line>, ParseError> {
     let bytes = src.as_bytes();
     let mut lines = Vec::new();
-    let mut start = 0_usize;
-    while start < src.len() {
-        let newline = src[start..]
-            .find('\n')
-            .map_or(src.len(), |offset| start + offset);
-        let end = if newline > start && bytes[newline - 1] == b'\r' {
-            newline - 1
-        } else {
-            newline
-        };
+    for raw in split_lines(src) {
+        let start = raw.start;
+        let end = raw.end;
         let mut position = start;
         while position < end && bytes[position] == b' ' {
             position += 1;
@@ -174,10 +172,6 @@ fn build_lines(src: &str) -> Result<Vec<Line>, ParseError> {
             indent: position - start,
             text_start: position,
         });
-        if newline == src.len() {
-            break;
-        }
-        start = newline + 1;
     }
     Ok(lines)
 }
@@ -337,7 +331,7 @@ impl<'a> Parser<'a> {
         if self.depth >= MAX_DEPTH {
             return Err(self.error(
                 self.line().map_or(0, |line| line.text_start),
-                "document nested too deeply",
+                format!("document nested too deeply (limit {MAX_DEPTH})"),
             ));
         }
         self.depth += 1;
@@ -470,6 +464,23 @@ impl<'a> Parser<'a> {
     /// The value on a `- ` line, which may be a compact nested sequence or
     /// mapping, a block scalar, a flow collection or a scalar.
     fn parse_item_value(&mut self, start: usize, indent: usize) -> Result<NodeId, ParseError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.error(
+                start,
+                format!("document nested too deeply (limit {MAX_DEPTH})"),
+            ));
+        }
+        self.depth += 1;
+        let result = self.parse_item_value_inner(start, indent);
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_item_value_inner(
+        &mut self,
+        start: usize,
+        indent: usize,
+    ) -> Result<NodeId, ParseError> {
         let line = self.line().expect("item line");
         let content = &self.src[start..line.end];
         if is_dash(content) {
@@ -1263,7 +1274,7 @@ fn parse_flow(
         return Err(ParseError::new(
             src,
             Span::new(*position, *position),
-            "flow collection nested too deeply",
+            format!("flow collection nested too deeply (limit {MAX_DEPTH})"),
         ));
     }
     skip_flow_space(src, position)?;
@@ -1566,6 +1577,7 @@ struct Out<'a> {
     pretty: bool,
     step: usize,
     depth: usize,
+    nest: usize,
     wrote: bool,
 }
 
@@ -1580,6 +1592,7 @@ impl<'a> Out<'a> {
             pretty,
             step,
             depth: 0,
+            nest: 0,
             wrote: false,
         }
     }
@@ -1660,6 +1673,18 @@ fn render_node(doc: &Doc, id: NodeId, out: &mut Out<'_>) -> Result<(), RenderErr
 }
 
 fn render_map(doc: &Doc, map: NodeId, out: &mut Out<'_>) -> Result<(), RenderError> {
+    if out.nest >= MAX_DEPTH {
+        return Err(RenderError::new(format!(
+            "document nested too deeply (limit {MAX_DEPTH})"
+        )));
+    }
+    out.nest += 1;
+    let result = render_map_inner(doc, map, out);
+    out.nest -= 1;
+    result
+}
+
+fn render_map_inner(doc: &Doc, map: NodeId, out: &mut Out<'_>) -> Result<(), RenderError> {
     let children = doc.children(map);
     if children.is_empty() {
         out.begin();
@@ -1725,6 +1750,18 @@ fn render_value_after_key(doc: &Doc, id: NodeId, out: &mut Out<'_>) -> Result<()
 }
 
 fn render_seq(doc: &Doc, seq: NodeId, out: &mut Out<'_>) -> Result<(), RenderError> {
+    if out.nest >= MAX_DEPTH {
+        return Err(RenderError::new(format!(
+            "document nested too deeply (limit {MAX_DEPTH})"
+        )));
+    }
+    out.nest += 1;
+    let result = render_seq_inner(doc, seq, out);
+    out.nest -= 1;
+    result
+}
+
+fn render_seq_inner(doc: &Doc, seq: NodeId, out: &mut Out<'_>) -> Result<(), RenderError> {
     let children = doc.children(seq);
     if children.is_empty() {
         out.begin();
@@ -1894,6 +1931,23 @@ fn render_block_scalar(text: &str, out: &mut Out<'_>) {
 }
 
 fn render_flow_value(doc: &Doc, id: NodeId, out: &mut Out<'_>) -> Result<(), RenderError> {
+    let container = matches!(doc.node(id), Some(Node::Map { .. } | Node::Seq { .. }));
+    if container {
+        if out.nest >= MAX_DEPTH {
+            return Err(RenderError::new(format!(
+                "document nested too deeply (limit {MAX_DEPTH})"
+            )));
+        }
+        out.nest += 1;
+    }
+    let result = render_flow_value_inner(doc, id, out);
+    if container {
+        out.nest -= 1;
+    }
+    result
+}
+
+fn render_flow_value_inner(doc: &Doc, id: NodeId, out: &mut Out<'_>) -> Result<(), RenderError> {
     match doc.node(id) {
         Some(Node::Map { children }) => {
             out.tok(TokKind::Punct, "{");
@@ -2395,5 +2449,23 @@ strip: |-
             .render(&doc, &RenderOpts::default(), &mut sink)
             .unwrap_err();
         assert!(error.msg.contains("element"), "{error}");
+    }
+
+    #[test]
+    fn escaped_cr_in_a_quoted_scalar_stays_content() {
+        let doc = parse("a: \"x\\ry\"\r\n");
+        let map = doc.children(doc.root)[0];
+        let pair = doc.children(map)[0];
+        let Some(Node::Pair { value, .. }) = doc.node(pair) else {
+            panic!("expected a pair");
+        };
+        assert_eq!(doc.leaf_text(*value).as_deref(), Some("x\ry"));
+    }
+
+    #[test]
+    fn literal_nul_is_rejected_with_a_position() {
+        let err = parse_result("a: x\0y\n").expect_err("NUL should be rejected");
+        assert!(err.msg.contains("NUL"), "{err}");
+        assert_eq!((err.line, err.col), (1, 5), "{err}");
     }
 }

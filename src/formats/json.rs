@@ -11,11 +11,9 @@ use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
 use crate::core::traverse::Roles;
+use crate::formats::lexer::MAX_DEPTH;
 use crate::formats::{Format, ParseOpts, Sniff};
 use crate::render::{self, RenderOpts, Writer};
-
-/// Nesting limit, so a pathological document cannot overflow the stack.
-const MAX_DEPTH: usize = 256;
 
 /// The JSON format.
 #[derive(Clone, Copy, Debug, Default)]
@@ -69,7 +67,7 @@ pub fn render_node(
 ) -> Result<(), RenderError> {
     let roles = doc.roles();
     let mut writer = Writer::new(sink, opts);
-    write_node(doc, id, roles, &mut writer)
+    write_node(doc, id, roles, &mut writer, 0)
 }
 
 fn write_node(
@@ -77,7 +75,13 @@ fn write_node(
     id: NodeId,
     roles: &Roles,
     writer: &mut Writer<'_>,
+    depth: usize,
 ) -> Result<(), RenderError> {
+    if depth > MAX_DEPTH {
+        return Err(RenderError::new(format!(
+            "document nested too deeply (limit {MAX_DEPTH})"
+        )));
+    }
     let node = doc
         .node(id)
         .ok_or_else(|| RenderError::new("node is outside the document"))?;
@@ -89,7 +93,14 @@ fn write_node(
                 .iter()
                 .any(|&child| matches!(doc.node(child), Some(Node::Pair { .. })))
             {
-                return write_members(doc, children, roles, writer, "root child is not a pair");
+                return write_members(
+                    doc,
+                    children,
+                    roles,
+                    writer,
+                    "root child is not a pair",
+                    depth,
+                );
             }
             // `.` at the root is the document content: prolog, doctype and
             // comments are metadata, and a stream keeps one value per document.
@@ -98,7 +109,7 @@ fn write_node(
                     // A stream keeps one JSON value per document, even minified.
                     writer.text("\n");
                 }
-                write_node(doc, child, roles, writer)?;
+                write_node(doc, child, roles, writer, depth)?;
             }
             Ok(())
         }
@@ -117,7 +128,7 @@ fn write_node(
                     writer.tok(TokKind::Punct, ",");
                 }
                 writer.nl();
-                write_node(doc, child, roles, writer)?;
+                write_node(doc, child, roles, writer, depth + 1)?;
             }
             writer.leave();
             if !first {
@@ -126,9 +137,14 @@ fn write_node(
             writer.tok(TokKind::Punct, "]");
             Ok(())
         }
-        Node::Map { children } => {
-            write_members(doc, children, roles, writer, "map child is not a pair")
-        }
+        Node::Map { children } => write_members(
+            doc,
+            children,
+            roles,
+            writer,
+            "map child is not a pair",
+            depth,
+        ),
         Node::Scalar { kind, .. } => {
             let text = scalar_text(doc, id)?;
             // A string is quoted; every other kind is already a JSON literal,
@@ -163,7 +179,7 @@ fn write_node(
             writer.tok(TokKind::Key, "\"tag\"");
             writer.tok(TokKind::Punct, ":");
             writer.space();
-            write_node(doc, *name, roles, writer)?;
+            write_node(doc, *name, roles, writer, depth + 1)?;
             writer.tok(TokKind::Punct, ",");
             writer.nl();
             writer.tok(TokKind::Key, "\"attrs\"");
@@ -188,7 +204,7 @@ fn write_node(
                 );
                 writer.tok(TokKind::Punct, ":");
                 writer.space();
-                write_node(doc, *value, roles, writer)?;
+                write_node(doc, *value, roles, writer, depth + 1)?;
             }
             writer.leave();
             if !first {
@@ -214,7 +230,7 @@ fn write_node(
                     writer.tok(TokKind::Punct, ",");
                 }
                 writer.nl();
-                write_node(doc, child, roles, writer)?;
+                write_node(doc, child, roles, writer, depth + 1)?;
             }
             writer.leave();
             if !first {
@@ -237,6 +253,7 @@ fn write_members(
     roles: &Roles,
     writer: &mut Writer<'_>,
     error: &'static str,
+    depth: usize,
 ) -> Result<(), RenderError> {
     writer.tok(TokKind::Punct, "{");
     writer.enter();
@@ -260,7 +277,7 @@ fn write_members(
         );
         writer.tok(TokKind::Punct, ":");
         writer.space();
-        write_node(doc, *value, roles, writer)?;
+        write_node(doc, *value, roles, writer, depth + 1)?;
     }
     writer.leave();
     if !first {
@@ -409,7 +426,7 @@ fn parse_json(input: &str) -> Result<Doc, ParseError> {
 
 fn parse_value(lexer: &mut Lexer<'_>, doc: &mut Doc, depth: usize) -> Result<NodeId, ParseError> {
     if depth > MAX_DEPTH {
-        return Err(lexer.err_here("document nests too deeply"));
+        return Err(lexer.err_here(format!("document nests too deeply (limit {MAX_DEPTH})")));
     }
     match lexer.peek() {
         Some(b'{') => parse_object(lexer, doc, depth),

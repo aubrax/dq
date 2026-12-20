@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError, line_col};
 use crate::core::sink::Sink;
+use crate::formats::lexer::split_lines;
 use crate::formats::{Format, Options, Sniff, json};
 use crate::render::{RenderOpts, Style};
 
@@ -96,19 +97,8 @@ fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
 fn parse_ini(input: &str) -> Result<Doc, ParseError> {
     let src = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut parser = Parser::new(src);
-    let mut offset = 0;
-    let mut line = 0;
-    while offset < src.len() {
-        line += 1;
-        let mut end = src[offset..]
-            .find('\n')
-            .map_or(src.len(), |newline| offset + newline);
-        let next = if end < src.len() { end + 1 } else { end };
-        if end > offset && src.as_bytes()[end - 1] == b'\r' {
-            end -= 1;
-        }
-        parser.line(offset, end, line)?;
-        offset = next;
+    for (index, line) in split_lines(src).into_iter().enumerate() {
+        parser.line(line.start, line.end, index + 1)?;
     }
     Ok(parser.doc)
 }

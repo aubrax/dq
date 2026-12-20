@@ -19,7 +19,9 @@
 //! * unknown tag names pass through, and a `p` or `li` (or anything else still
 //!   open) is auto-closed when an ancestor closes;
 //! * whitespace-only text is dropped outside `pre`, which is what lets the
-//!   pretty printer re-indent without changing the parsed tree.
+//!   pretty printer re-indent without changing the parsed tree;
+//! * a leading UTF-8 BOM is stripped, and every NUL in the input is replaced
+//!   with U+FFFD as HTML5 input-stream preprocessing requires.
 //!
 //! Truly unbalanced markup (an unterminated start tag or quoted value) is the
 //! only fatal condition; stray close tags are ignored.
@@ -27,6 +29,7 @@
 use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
+use crate::formats::lexer::MAX_DEPTH;
 use crate::formats::{Format, ParseOpts, Sniff};
 use crate::render::{RenderOpts, Writer};
 
@@ -290,9 +293,17 @@ fn looks_like_tag(src: &str, pos: usize) -> bool {
 }
 
 fn parse_html(input: &str) -> Result<Doc, ParseError> {
-    let mut parser = Parser::new(input);
+    let stripped = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let replaced;
+    let src = if stripped.contains('\0') {
+        replaced = stripped.replace('\0', "\u{fffd}");
+        replaced.as_str()
+    } else {
+        stripped
+    };
+    let mut parser = Parser::new(src);
     let mut doc = Doc::new("html");
-    doc.src.push_str(input);
+    doc.src.push_str(src);
 
     // The synthetic root is the sentinel; every open element sits above it.
     let mut stack: Vec<(NodeId, String)> = vec![(doc.root, String::new())];
@@ -507,6 +518,12 @@ fn parse_start_tag(
         }
         return Ok(());
     }
+    if stack.len() > MAX_DEPTH {
+        return Err(parser.err_at(
+            start,
+            format!("document nested too deeply (limit {MAX_DEPTH})"),
+        ));
+    }
     stack.push((element, lower));
     Ok(())
 }
@@ -572,19 +589,29 @@ fn render_root(doc: &Doc, writer: &mut Writer<'_>) -> Result<(), RenderError> {
         if index > 0 {
             writer.nl();
         }
-        render_node(doc, child, writer)?;
+        render_node(doc, child, writer, 1)?;
     }
     Ok(())
 }
 
-fn render_node(doc: &Doc, id: NodeId, writer: &mut Writer<'_>) -> Result<(), RenderError> {
+fn render_node(
+    doc: &Doc,
+    id: NodeId,
+    writer: &mut Writer<'_>,
+    depth: usize,
+) -> Result<(), RenderError> {
+    if depth > MAX_DEPTH {
+        return Err(RenderError::new(format!(
+            "document nested too deeply (limit {MAX_DEPTH})"
+        )));
+    }
     match doc
         .node(id)
         .ok_or_else(|| RenderError::new("node is outside the document"))?
     {
         Node::Root { .. } | Node::Map { .. } | Node::Seq { .. } => {
             for &child in doc.children(id) {
-                render_node(doc, child, writer)?;
+                render_node(doc, child, writer, depth)?;
             }
             Ok(())
         }
@@ -621,7 +648,7 @@ fn render_node(doc: &Doc, id: NodeId, writer: &mut Writer<'_>) -> Result<(), Ren
                 return Ok(());
             }
             writer.tok(TokKind::Punct, ">");
-            render_children(doc, &lower, children, writer)?;
+            render_children(doc, &lower, children, writer, depth)?;
             writer.tok(TokKind::Punct, "</");
             writer.tok(TokKind::Tag, name_text);
             writer.tok(TokKind::Punct, ">");
@@ -656,6 +683,7 @@ fn render_children(
     name: &str,
     children: &[NodeId],
     writer: &mut Writer<'_>,
+    depth: usize,
 ) -> Result<(), RenderError> {
     let inline = is_rawtext(name)
         || name == "pre"
@@ -664,14 +692,14 @@ fn render_children(
             .any(|&child| matches!(doc.node(child), Some(Node::Scalar { .. })));
     if inline || children.is_empty() {
         for &child in children {
-            render_node(doc, child, writer)?;
+            render_node(doc, child, writer, depth + 1)?;
         }
         return Ok(());
     }
     writer.enter();
     for &child in children {
         writer.nl();
-        render_node(doc, child, writer)?;
+        render_node(doc, child, writer, depth + 1)?;
     }
     writer.leave();
     writer.nl();
@@ -885,5 +913,11 @@ mod tests {
             );
             assert_eq!((err.line, err.col), (line, col), "{text:?} -> {err}");
         }
+    }
+
+    #[test]
+    fn strips_a_leading_bom_and_replaces_nul() {
+        let doc = parse("\u{feff}<p>a\0b</p>");
+        assert_eq!(render(&doc, Style::Minify), "<p>a\u{fffd}b</p>");
     }
 }

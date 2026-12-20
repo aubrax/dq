@@ -49,6 +49,7 @@ pub mod csv;
 pub mod html;
 pub mod ini;
 pub mod json;
+pub mod lexer;
 pub mod toml;
 pub mod xml;
 pub mod yaml;
