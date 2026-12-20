@@ -575,8 +575,15 @@ mod tests {
 
     fn render(doc: &Doc, style: Style) -> String {
         let mut sink = PlainSink::new();
-        Ini.render(doc, &RenderOpts { style }, &mut sink)
-            .expect("render");
+        Ini.render(
+            doc,
+            &RenderOpts {
+                style,
+                ..Default::default()
+            },
+            &mut sink,
+        )
+        .expect("render");
         sink.into_string()
     }
 

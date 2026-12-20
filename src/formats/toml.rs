@@ -1844,6 +1844,7 @@ fn inline_len(doc: &Doc, seq: NodeId) -> Result<usize, RenderError> {
     {
         let opts = RenderOpts {
             style: Style::Minify,
+            ..Default::default()
         };
         let mut out = Out::new(&mut text, &opts);
         render_array_inline(doc, seq, &mut out)?;
@@ -1900,8 +1901,15 @@ mod tests {
 
     fn render(doc: &Doc, style: Style) -> String {
         let mut sink = PlainSink::new();
-        Toml.render(doc, &RenderOpts { style }, &mut sink)
-            .expect("render");
+        Toml.render(
+            doc,
+            &RenderOpts {
+                style,
+                ..Default::default()
+            },
+            &mut sink,
+        )
+        .expect("render");
         sink.into_string()
     }
 

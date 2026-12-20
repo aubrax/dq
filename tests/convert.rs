@@ -227,6 +227,36 @@ fn csv_from_an_object_is_a_render_error() {
 }
 
 #[test]
+fn convert_from_csv_no_header_to_json_succeeds() {
+    let output = run_with_stdin(
+        &[
+            "convert",
+            "--from",
+            "csv",
+            "--no-header",
+            "--to",
+            "json",
+            "--minify",
+            "-",
+        ],
+        b"1,2\n3,4\n",
+    );
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert_eq!(stdout(&output), "[[\"1\",\"2\"],[\"3\",\"4\"]]\n");
+}
+
+#[test]
+fn delim_with_json_source_and_yaml_target_is_a_usage_error() {
+    let output = run_with_stdin(
+        &[
+            "convert", "--from", "json", "--to", "yaml", "--delim", ";", "-",
+        ],
+        br#"{"a":1}"#,
+    );
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+}
+
+#[test]
 fn delim_with_a_json_target_is_a_usage_error() {
     let output = run_with_stdin(
         &[

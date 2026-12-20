@@ -95,7 +95,7 @@ impl Default for Sniff {
 /// field separator (`None` means the format default, a comma) and
 /// [`Options::no_header`] to treat the first row as data instead of a header
 /// row. The command line exposes them as `--delim C` and `--no-header`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     /// Field separator for CSV/TSV; `None` uses the format default.
     pub delim: Option<u8>,
@@ -106,6 +106,18 @@ pub struct Options {
 /// The parser-option type named by the [`Format`] trait. Formats that need no
 /// options keep the name they have always used.
 pub type ParseOpts = Options;
+
+/// Which command-line option groups a format understands, as a trait
+/// capability instead of name checks in the CLI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OptionSupport {
+    /// `--delim C` selects the field separator (CSV/TSV).
+    pub delim: bool,
+    /// `--no-header` suppresses or skips the header row (CSV/TSV).
+    pub no_header: bool,
+    /// `--root NAME` names the markup wrapper element (XML/HTML).
+    pub root: bool,
+}
 
 /// One document format.
 pub trait Format: Send + Sync {
@@ -124,6 +136,11 @@ pub trait Format: Send + Sync {
 
     /// Guess from the first bytes of a document.
     fn sniff(&self, head: &[u8]) -> Sniff;
+
+    /// Option groups this format accepts; none by default.
+    fn options(&self) -> OptionSupport {
+        OptionSupport::default()
+    }
 
     fn parse(&self, src: &str, opts: &ParseOpts) -> Result<Doc, ParseError>;
 

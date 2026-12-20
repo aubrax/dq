@@ -6,6 +6,7 @@ pub mod theme;
 
 use crate::core::doc::TokKind;
 use crate::core::sink::Sink;
+use crate::formats::Options;
 
 /// How a document should be laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,15 +16,21 @@ pub enum Style {
 }
 
 /// Rendering knobs handed to [`crate::formats::Format::render`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderOpts {
     pub style: Style,
+    /// Format options shared with parsing (`--delim`, `--no-header`).
+    pub options: Options,
+    /// Wrapper element name for markup targets (`--root`).
+    pub root: String,
 }
 
 impl Default for RenderOpts {
     fn default() -> Self {
         Self {
             style: Style::Pretty { indent: 2 },
+            options: Options::default(),
+            root: "root".to_string(),
         }
     }
 }

@@ -2164,8 +2164,15 @@ mod tests {
 
     fn render(doc: &Doc, style: Style) -> String {
         let mut sink = String::new();
-        Yaml.render(doc, &RenderOpts { style }, &mut sink)
-            .expect("render");
+        Yaml.render(
+            doc,
+            &RenderOpts {
+                style,
+                ..Default::default()
+            },
+            &mut sink,
+        )
+        .expect("render");
         sink
     }
 

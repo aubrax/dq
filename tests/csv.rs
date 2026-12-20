@@ -133,7 +133,7 @@ fn bom_is_stripped_and_a_trailing_blank_line_is_ignored() {
 fn tsv_extension_and_delimiter_flag_select_tabs() {
     let from_extension = run(&["fmt", "--minify", &arg(&golden("input/data.tsv"))]);
     assert_eq!(code(&from_extension), 0, "{}", stderr(&from_extension));
-    assert_eq!(stdout(&from_extension), "name,note\nada,x\nbob,y\n");
+    assert_eq!(stdout(&from_extension), "name\tnote\nada\tx\nbob\ty\n");
 
     let literal_tab = run_with_stdin(
         &["query", "--from", "csv", "--delim", "\t", "-r", "[0].b"],
@@ -214,6 +214,23 @@ fn bad_delimiters_are_usage_errors() {
     let missing = run(&["fmt", "--delim"]);
     assert_eq!(code(&missing), 1);
     assert!(stderr(&missing).contains("--delim needs a character"));
+}
+
+#[test]
+fn fmt_with_semicolon_delimiter_round_trips() {
+    let once = run_with_stdin(
+        &["fmt", "--from", "csv", "--minify", "--delim", ";"],
+        b"a;b\nx;y\n",
+    );
+    assert_eq!(code(&once), 0, "{}", stderr(&once));
+    assert_eq!(stdout(&once), "a;b\nx;y\n");
+
+    let twice = run_with_stdin(
+        &["fmt", "--from", "csv", "--minify", "--delim", ";"],
+        &once.stdout,
+    );
+    assert_eq!(code(&twice), 0, "{}", stderr(&twice));
+    assert_eq!(stdout(&twice), stdout(&once));
 }
 
 #[test]

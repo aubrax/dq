@@ -762,8 +762,15 @@ mod tests {
 
     fn render(doc: &Doc, style: Style) -> String {
         let mut sink = PlainSink::new();
-        Json.render(doc, &RenderOpts { style }, &mut sink)
-            .expect("render");
+        Json.render(
+            doc,
+            &RenderOpts {
+                style,
+                ..Default::default()
+            },
+            &mut sink,
+        )
+        .expect("render");
         sink.into_string()
     }
 
@@ -985,6 +992,7 @@ mod tests {
                 id,
                 &RenderOpts {
                     style: Style::Minify,
+                    ..Default::default()
                 },
                 &mut sink,
             )
@@ -1004,6 +1012,7 @@ mod tests {
             empty_number,
             &RenderOpts {
                 style: Style::Minify,
+                ..Default::default()
             },
             &mut sink,
         )

@@ -10,9 +10,8 @@
 use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::RenderError;
 use crate::core::sink::Sink;
-use crate::formats::Format;
-use crate::formats::json;
 use crate::formats::lexer::MAX_DEPTH;
+use crate::formats::{Format, Options};
 use crate::render::{RenderOpts, Style};
 
 /// Knobs for a conversion.
@@ -51,7 +50,7 @@ pub fn convert(
         "toml" => render_toml(target, source, opts, sink),
         "xml" => render_markup(target, source, opts, sink, false),
         "html" => render_markup(target, source, opts, sink, true),
-        "csv" => render_csv(source, opts, sink),
+        "csv" => target.render(source, &render_opts(opts), sink),
         "ini" => render_ini(target, source, opts, sink),
         other => Err(RenderError::new(format!(
             "no conversion projection to '{other}'"
@@ -60,7 +59,14 @@ pub fn convert(
 }
 
 fn render_opts(opts: &ConvertOpts) -> RenderOpts {
-    RenderOpts { style: opts.style }
+    RenderOpts {
+        style: opts.style,
+        options: Options {
+            delim: opts.delim,
+            no_header: opts.no_header,
+        },
+        root: opts.root.clone(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -768,172 +774,6 @@ impl Builder {
             ))),
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// CSV
-// ---------------------------------------------------------------------------
-
-fn render_csv(source: &Doc, opts: &ConvertOpts, sink: &mut dyn Sink) -> Result<(), RenderError> {
-    let Some(seq) = root_seq(source) else {
-        return Err(RenderError::new(
-            "CSV document root must be a sequence of maps or sequences",
-        ));
-    };
-    let rows = source.children(seq);
-    let Some(&first) = rows.first() else {
-        return Ok(());
-    };
-    let delim = opts.delim.unwrap_or(b',');
-    match source.node(first) {
-        Some(Node::Map { .. }) => render_csv_maps(source, rows, opts, delim, sink),
-        Some(Node::Seq { .. }) => render_csv_seqs(source, rows, delim, sink),
-        _ => Err(RenderError::new(
-            "CSV document root must be a sequence of maps or sequences",
-        )),
-    }
-}
-
-fn root_seq(src: &Doc) -> Option<NodeId> {
-    match src.node(src.root)? {
-        Node::Seq { .. } => Some(src.root),
-        Node::Root { .. } => {
-            let values: Vec<NodeId> = src
-                .children(src.root)
-                .iter()
-                .copied()
-                .filter(|&id| !is_root_metadata(src, id))
-                .collect();
-            (values.len() == 1 && matches!(src.node(values[0]), Some(Node::Seq { .. })))
-                .then_some(values[0])
-        }
-        _ => None,
-    }
-}
-
-fn render_csv_maps(
-    src: &Doc,
-    rows: &[NodeId],
-    opts: &ConvertOpts,
-    delim: u8,
-    sink: &mut dyn Sink,
-) -> Result<(), RenderError> {
-    let mut header: Vec<String> = Vec::new();
-    for (index, &row) in rows.iter().enumerate() {
-        let Some(Node::Map { .. }) = src.node(row) else {
-            return Err(RenderError::new(format!(
-                "CSV row {} is not a map",
-                index + 1
-            )));
-        };
-        for &pair in src.children(row) {
-            let Some(Node::Pair { key, .. }) = src.node(pair) else {
-                return Err(RenderError::new(format!(
-                    "CSV row {} contains a non-pair",
-                    index + 1
-                )));
-            };
-            let name = key_text(src, *key);
-            if !header.contains(&name) {
-                header.push(name);
-            }
-        }
-    }
-    if header.is_empty() {
-        return Ok(());
-    }
-    if !opts.no_header {
-        write_csv_row(sink, &header, TokKind::Key, delim);
-        sink.text("\n");
-    }
-    for (index, &row) in rows.iter().enumerate() {
-        let mut fields = Vec::with_capacity(header.len());
-        for name in &header {
-            let value = src
-                .children(row)
-                .iter()
-                .find_map(|&pair| match src.node(pair) {
-                    Some(Node::Pair { key, value }) if key_text(src, *key) == *name => Some(*value),
-                    _ => None,
-                });
-            match value {
-                Some(value) => fields.push(csv_cell(src, value, index)?),
-                None => fields.push(String::new()),
-            }
-        }
-        write_csv_row(sink, &fields, TokKind::Str, delim);
-        if index + 1 < rows.len() {
-            sink.text("\n");
-        }
-    }
-    Ok(())
-}
-
-fn render_csv_seqs(
-    src: &Doc,
-    rows: &[NodeId],
-    delim: u8,
-    sink: &mut dyn Sink,
-) -> Result<(), RenderError> {
-    for (index, &row) in rows.iter().enumerate() {
-        let Some(Node::Seq { .. }) = src.node(row) else {
-            return Err(RenderError::new(format!(
-                "CSV row {} is not a sequence (rows must not mix maps and sequences)",
-                index + 1
-            )));
-        };
-        let mut fields = Vec::new();
-        for &cell in src.children(row) {
-            fields.push(csv_cell(src, cell, index)?);
-        }
-        write_csv_row(sink, &fields, TokKind::Str, delim);
-        if index + 1 < rows.len() {
-            sink.text("\n");
-        }
-    }
-    Ok(())
-}
-
-fn csv_cell(src: &Doc, id: NodeId, row: usize) -> Result<String, RenderError> {
-    match src.node(id) {
-        Some(Node::Scalar { .. }) => Ok(json::scalar_text(src, id)?.into_owned()),
-        Some(Node::Raw { span, .. }) => Ok(raw_text(src, *span).to_string()),
-        Some(_) => Err(RenderError::new(format!(
-            "CSV cannot express a {} inside row {}",
-            kind_name(src, id),
-            row + 1
-        ))),
-        None => Err(RenderError::new("CSV cell is outside the document")),
-    }
-}
-
-fn write_csv_row(sink: &mut dyn Sink, fields: &[String], kind: TokKind, delim: u8) {
-    for (index, field) in fields.iter().enumerate() {
-        if index > 0 {
-            sink.tok(TokKind::Punct, &(delim as char).to_string());
-        }
-        sink.tok(kind, &csv_quote(field, delim));
-    }
-}
-
-fn csv_quote(text: &str, delim: u8) -> String {
-    let needs_quotes = text.is_empty()
-        || text
-            .bytes()
-            .any(|byte| byte == delim || byte == b'"' || byte == b'\r' || byte == b'\n');
-    if !needs_quotes {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for ch in text.chars() {
-        if ch == '"' {
-            out.push('"');
-        }
-        out.push(ch);
-    }
-    out.push('"');
-    out
 }
 
 // ---------------------------------------------------------------------------

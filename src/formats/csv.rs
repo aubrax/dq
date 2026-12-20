@@ -37,7 +37,7 @@ use std::collections::HashSet;
 use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
-use crate::formats::{Format, Options, Sniff, json};
+use crate::formats::{Format, OptionSupport, Options, Sniff, json};
 use crate::render::RenderOpts;
 
 /// The CSV/TSV format.
@@ -59,17 +59,20 @@ impl Format for Csv {
         Sniff::NONE
     }
 
+    fn options(&self) -> OptionSupport {
+        OptionSupport {
+            delim: true,
+            no_header: true,
+            root: false,
+        }
+    }
+
     fn parse(&self, src: &str, opts: &Options) -> Result<Doc, ParseError> {
         parse_csv(src, opts)
     }
 
-    fn render(
-        &self,
-        doc: &Doc,
-        _opts: &RenderOpts,
-        sink: &mut dyn Sink,
-    ) -> Result<(), RenderError> {
-        render_csv(doc, sink)
+    fn render(&self, doc: &Doc, opts: &RenderOpts, sink: &mut dyn Sink) -> Result<(), RenderError> {
+        render_csv(doc, opts, sink)
     }
 }
 
@@ -269,16 +272,20 @@ fn parse_field(src: &str, delim: u8, pos: &mut usize) -> Result<Field, ParseErro
 // Rendering
 // ---------------------------------------------------------------------------
 
-fn render_csv(doc: &Doc, sink: &mut dyn Sink) -> Result<(), RenderError> {
-    let Some(Node::Seq { children }) = doc.node(doc.root) else {
-        return Err(RenderError::new("CSV document root must be a sequence"));
+fn render_csv(doc: &Doc, opts: &RenderOpts, sink: &mut dyn Sink) -> Result<(), RenderError> {
+    let Some(seq) = root_seq(doc) else {
+        return Err(RenderError::new(
+            "CSV document root must be a sequence of maps or sequences",
+        ));
     };
-    let Some(&first) = children.first() else {
+    let rows = doc.children(seq);
+    let Some(&first) = rows.first() else {
         return Ok(());
     };
+    let delim = opts.options.delim.unwrap_or(b',');
     match doc.node(first) {
-        Some(Node::Map { .. }) => render_map_rows(doc, children, sink),
-        Some(Node::Seq { .. }) => render_seq_rows(doc, children, sink),
+        Some(Node::Map { .. }) => render_map_rows(doc, rows, opts.options.no_header, delim, sink),
+        Some(Node::Seq { .. }) => render_seq_rows(doc, rows, delim, sink),
         Some(_) => Err(RenderError::new(
             "CSV rows must be maps (with a header) or sequences (without one)",
         )),
@@ -286,55 +293,84 @@ fn render_csv(doc: &Doc, sink: &mut dyn Sink) -> Result<(), RenderError> {
     }
 }
 
-fn render_map_rows(doc: &Doc, rows: &[NodeId], sink: &mut dyn Sink) -> Result<(), RenderError> {
-    let mut header: Option<Vec<String>> = None;
+fn root_seq(doc: &Doc) -> Option<NodeId> {
+    match doc.node(doc.root)? {
+        Node::Seq { .. } => Some(doc.root),
+        Node::Root { .. } => {
+            let values: Vec<NodeId> = doc
+                .children(doc.root)
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    !matches!(
+                        doc.node(id),
+                        Some(Node::Comment { .. })
+                            | Some(Node::Raw {
+                                kind: TokKind::Decl,
+                                ..
+                            })
+                    )
+                })
+                .collect();
+            (values.len() == 1 && matches!(doc.node(values[0]), Some(Node::Seq { .. })))
+                .then_some(values[0])
+        }
+        _ => None,
+    }
+}
+
+fn render_map_rows(
+    doc: &Doc,
+    rows: &[NodeId],
+    no_header: bool,
+    delim: u8,
+    sink: &mut dyn Sink,
+) -> Result<(), RenderError> {
+    let mut header: Vec<String> = Vec::new();
     for (index, &row) in rows.iter().enumerate() {
-        let Some(Node::Map { children: pairs }) = doc.node(row) else {
-            return Err(RenderError::new("CSV rows must not mix maps and sequences"));
-        };
-        let mut names = Vec::with_capacity(pairs.len());
-        let mut values = Vec::with_capacity(pairs.len());
-        for &pair in pairs {
-            let Some(Node::Pair { key, value }) = doc.node(pair) else {
+        if !matches!(doc.node(row), Some(Node::Map { .. })) {
+            return Err(RenderError::new(format!(
+                "CSV rows must not mix maps and sequences (row {} is not a map)",
+                index + 1
+            )));
+        }
+        for &pair in doc.children(row) {
+            let Some(Node::Pair { key, .. }) = doc.node(pair) else {
                 return Err(RenderError::new("CSV map row contains a non-pair"));
             };
-            names.push(key_text(doc, *key)?);
-            values.push(cell_text(doc, *value)?);
-        }
-        match &header {
-            None => {
-                if !names.is_empty() {
-                    write_row(sink, &names, TokKind::Key);
-                    sink.text("\n");
-                }
-                header = Some(names);
-                write_row(sink, &values, TokKind::Str);
-            }
-            Some(expected) if *expected == names => {
-                sink.text("\n");
-                write_row(sink, &values, TokKind::Str);
-            }
-            Some(_) => {
-                return Err(RenderError::new(format!(
-                    "CSV row {} does not match the header",
-                    index + 1
-                )));
+            let name = key_text(doc, *key)?;
+            if !header.contains(&name) {
+                header.push(name);
             }
         }
     }
-    Ok(())
-}
-
-fn render_seq_rows(doc: &Doc, rows: &[NodeId], sink: &mut dyn Sink) -> Result<(), RenderError> {
+    if header.is_empty() {
+        return Ok(());
+    }
+    if !no_header {
+        write_row(sink, &header, TokKind::Key, delim);
+        sink.text("\n");
+    }
     for (index, &row) in rows.iter().enumerate() {
-        let Some(Node::Seq { children: cells }) = doc.node(row) else {
-            return Err(RenderError::new("CSV rows must not mix maps and sequences"));
-        };
-        let values: Vec<String> = cells
-            .iter()
-            .map(|&cell| cell_text(doc, cell))
-            .collect::<Result<_, _>>()?;
-        write_row(sink, &values, TokKind::Str);
+        let mut fields = Vec::with_capacity(header.len());
+        for name in &header {
+            let value = doc
+                .children(row)
+                .iter()
+                .find_map(|&pair| match doc.node(pair) {
+                    Some(Node::Pair { key, value })
+                        if key_text(doc, *key).ok().as_deref() == Some(name.as_str()) =>
+                    {
+                        Some(*value)
+                    }
+                    _ => None,
+                });
+            match value {
+                Some(value) => fields.push(cell_text(doc, value, index)?),
+                None => fields.push(String::new()),
+            }
+        }
+        write_row(sink, &fields, TokKind::Str, delim);
         if index + 1 < rows.len() {
             sink.text("\n");
         }
@@ -342,20 +378,47 @@ fn render_seq_rows(doc: &Doc, rows: &[NodeId], sink: &mut dyn Sink) -> Result<()
     Ok(())
 }
 
-fn write_row(sink: &mut dyn Sink, fields: &[String], kind: TokKind) {
+fn render_seq_rows(
+    doc: &Doc,
+    rows: &[NodeId],
+    delim: u8,
+    sink: &mut dyn Sink,
+) -> Result<(), RenderError> {
+    for (index, &row) in rows.iter().enumerate() {
+        let Some(Node::Seq { children: cells }) = doc.node(row) else {
+            return Err(RenderError::new(format!(
+                "CSV rows must not mix maps and sequences (row {} is not a sequence)",
+                index + 1
+            )));
+        };
+        let values: Vec<String> = cells
+            .iter()
+            .map(|&cell| cell_text(doc, cell, index))
+            .collect::<Result<_, _>>()?;
+        write_row(sink, &values, TokKind::Str, delim);
+        if index + 1 < rows.len() {
+            sink.text("\n");
+        }
+    }
+    Ok(())
+}
+
+fn write_row(sink: &mut dyn Sink, fields: &[String], kind: TokKind, delim: u8) {
     for (index, field) in fields.iter().enumerate() {
         if index > 0 {
-            sink.tok(TokKind::Punct, ",");
+            sink.tok(TokKind::Punct, &(delim as char).to_string());
         }
-        sink.tok(kind, &quote_field(field));
+        sink.tok(kind, &quote_field(field, delim));
     }
 }
 
 /// Quote a field when it needs it: empty, or containing the output delimiter, a
 /// quote, CR or LF. `"` is doubled inside the quoted text.
-fn quote_field(text: &str) -> String {
-    let needs_quotes =
-        text.is_empty() || text.chars().any(|ch| matches!(ch, ',' | '"' | '\r' | '\n'));
+fn quote_field(text: &str, delim: u8) -> String {
+    let needs_quotes = text.is_empty()
+        || text
+            .bytes()
+            .any(|byte| byte == delim || byte == b'"' || byte == b'\r' || byte == b'\n');
     if !needs_quotes {
         return text.to_string();
     }
@@ -371,26 +434,46 @@ fn quote_field(text: &str) -> String {
     out
 }
 
+fn raw_text(doc: &Doc, span: Span) -> &str {
+    let text = doc.slice(span);
+    text.strip_prefix("<![CDATA[")
+        .and_then(|rest| rest.strip_suffix("]]>"))
+        .unwrap_or(text)
+}
+
 fn key_text(doc: &Doc, id: NodeId) -> Result<String, RenderError> {
     match doc.node(id) {
         Some(Node::Scalar { .. }) => Ok(json::scalar_text(doc, id)?.into_owned()),
-        Some(Node::Raw { span, .. }) => Ok(doc.slice(*span).to_string()),
+        Some(Node::Raw { span, .. }) => Ok(raw_text(doc, *span).to_string()),
         Some(_) => Err(RenderError::new("CSV header cell must be a scalar")),
         None => Err(RenderError::new("CSV header cell is outside the document")),
     }
 }
 
-fn cell_text(doc: &Doc, id: NodeId) -> Result<String, RenderError> {
+fn cell_text(doc: &Doc, id: NodeId, row: usize) -> Result<String, RenderError> {
     match doc.node(id) {
         Some(Node::Scalar { .. }) => Ok(json::scalar_text(doc, id)?.into_owned()),
-        Some(Node::Raw { span, .. }) => Ok(doc.slice(*span).to_string()),
-        Some(Node::Map { .. }) => Err(RenderError::new("CSV cannot express a nested map")),
-        Some(Node::Seq { .. }) => Err(RenderError::new("CSV cannot express a nested sequence")),
-        Some(Node::Elem { .. }) => Err(RenderError::new("CSV cannot express an element node")),
-        Some(Node::Comment { .. }) => Err(RenderError::new("CSV cannot express a comment")),
-        Some(Node::Pair { .. } | Node::Root { .. }) => {
-            Err(RenderError::new("CSV cell must be a scalar"))
-        }
+        Some(Node::Raw { span, .. }) => Ok(raw_text(doc, *span).to_string()),
+        Some(Node::Map { .. }) => Err(RenderError::new(format!(
+            "CSV cannot express a nested map inside row {}",
+            row + 1
+        ))),
+        Some(Node::Seq { .. }) => Err(RenderError::new(format!(
+            "CSV cannot express a nested sequence inside row {}",
+            row + 1
+        ))),
+        Some(Node::Elem { .. }) => Err(RenderError::new(format!(
+            "CSV cannot express an element node inside row {}",
+            row + 1
+        ))),
+        Some(Node::Comment { .. }) => Err(RenderError::new(format!(
+            "CSV cannot express a comment inside row {}",
+            row + 1
+        ))),
+        Some(Node::Pair { .. } | Node::Root { .. }) => Err(RenderError::new(format!(
+            "CSV cell must be a scalar (row {})",
+            row + 1
+        ))),
         None => Err(RenderError::new("CSV cell is outside the document")),
     }
 }

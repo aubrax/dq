@@ -30,9 +30,12 @@ use crate::core::sink::Sink;
 use crate::formats::json;
 use crate::render::{RenderOpts, Style};
 
-const MINIFIED: RenderOpts = RenderOpts {
-    style: Style::Minify,
-};
+fn minified() -> RenderOpts {
+    RenderOpts {
+        style: Style::Minify,
+        ..Default::default()
+    }
+}
 
 /// Write one result. With `raw`, a scalar prints its decoded text with no
 /// quotes or escaping; every other node still prints as compact JSON.
@@ -48,5 +51,5 @@ pub fn write_result(
         sink.text(&json::scalar_text(doc, id)?);
         return Ok(());
     }
-    json::render_node(doc, id, &MINIFIED, sink)
+    json::render_node(doc, id, &minified(), sink)
 }

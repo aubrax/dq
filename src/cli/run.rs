@@ -141,7 +141,7 @@ fn load_document(
     };
     let format = forced.unwrap_or_else(|| detect_for(input, text.as_bytes()));
     let mut opts = *opts;
-    if opts.delim.is_none() && format.name() == "csv" && has_extension(input, "tsv") {
+    if opts.delim.is_none() && format.options().delim && has_extension(input, "tsv") {
         opts.delim = Some(b'\t');
     }
     match format.parse(&text, &opts) {
@@ -343,7 +343,6 @@ fn cmd_fmt(args: &[String]) -> i32 {
             indent: indent.unwrap_or(2),
         }
     };
-    let opts = RenderOpts { style };
     let forced = match resolve_format(from.as_deref()) {
         Ok(format) => format,
         Err(err) => return usage_error(&err),
@@ -356,6 +355,18 @@ fn cmd_fmt(args: &[String]) -> i32 {
         let Loaded { doc, format, .. } = match load_document(input, forced, &options) {
             Ok(loaded) => loaded,
             Err(code) => return code,
+        };
+        if let Err(err) = validate_options(format, None, &options) {
+            return usage_error(&err);
+        }
+        let mut render_options = options;
+        if render_options.delim.is_none() && format.options().delim && has_extension(input, "tsv") {
+            render_options.delim = Some(b'\t');
+        }
+        let opts = RenderOpts {
+            style,
+            options: render_options,
+            root: "root".to_string(),
         };
         let mut plain = PlainSink::new();
         let rendered = if color {
@@ -386,6 +397,7 @@ fn cmd_convert(args: &[String]) -> i32 {
     let mut from: Option<String> = None;
     let mut to: Option<String> = None;
     let mut root = "root".to_string();
+    let mut root_given = false;
     let mut color = ColorChoice::Auto;
     let mut minify = false;
     let mut indent: Option<usize> = None;
@@ -428,12 +440,14 @@ fn cmd_convert(args: &[String]) -> i32 {
             match args.get(index + 1) {
                 Some(value) => {
                     root = value.clone();
+                    root_given = true;
                     index += 1;
                 }
                 None => return usage_error("--root needs an element name"),
             }
         } else if let Some(value) = arg.strip_prefix("--root=") {
             root = value.to_string();
+            root_given = true;
         } else if arg == "--color" {
             match args.get(index + 1) {
                 Some(value) => match parse_color(value) {
@@ -511,10 +525,10 @@ fn cmd_convert(args: &[String]) -> i32 {
         Ok(None) => unreachable!("a name was given"),
         Err(err) => return usage_error(&err),
     };
-    if target.name() != "csv" && (options.delim.is_some() || options.no_header) {
-        return usage_error("--delim and --no-header are only valid with --to csv");
+    if root_given && !target.options().root {
+        return usage_error("--root is only valid with an xml or html target");
     }
-    if matches!(target.name(), "xml" | "html") && !valid_markup_name(&root) {
+    if target.options().root && !valid_markup_name(&root) {
         return usage_error(&format!("--root needs an XML element name, not '{root}'"));
     }
     let forced = match resolve_format(from.as_deref()) {
@@ -528,20 +542,27 @@ fn cmd_convert(args: &[String]) -> i32 {
             indent: indent.unwrap_or(2),
         }
     };
-    let convert_opts = ConvertOpts {
-        style,
-        root,
-        delim: options.delim,
-        no_header: options.no_header,
-    };
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let color = color.enabled();
     for input in &inputs(files) {
-        let Loaded { doc, .. } = match load_document(input, forced, &options) {
+        let Loaded { doc, format, .. } = match load_document(input, forced, &options) {
             Ok(loaded) => loaded,
             Err(code) => return code,
+        };
+        if let Err(err) = validate_options(format, Some(target), &options) {
+            return usage_error(&err);
+        }
+        let mut render_options = options;
+        if render_options.delim.is_none() && target.options().delim && has_extension(input, "tsv") {
+            render_options.delim = Some(b'\t');
+        }
+        let convert_opts = ConvertOpts {
+            style,
+            root: root.clone(),
+            delim: render_options.delim,
+            no_header: render_options.no_header,
         };
         let mut plain = PlainSink::new();
         let rendered = if color {
@@ -576,6 +597,25 @@ fn valid_markup_name(name: &str) -> bool {
     };
     (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+}
+
+/// CSV options are valid when either end of the operation is a csv/tsv format.
+fn validate_options(
+    source: &dyn Format,
+    target: Option<&dyn Format>,
+    options: &Options,
+) -> Result<(), String> {
+    let source_support = source.options();
+    let target_support = target.map(|format| format.options()).unwrap_or_default();
+    let delim_ok = source_support.delim || target_support.delim;
+    let no_header_ok = source_support.no_header || target_support.no_header;
+    if (options.delim.is_some() && !delim_ok) || (options.no_header && !no_header_ok) {
+        return Err(
+            "--delim and --no-header are only valid when the source or target is csv/tsv (--to csv or --from csv)"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 fn cmd_query(args: &[String]) -> i32 {
@@ -677,10 +717,13 @@ fn cmd_query(args: &[String]) -> i32 {
     let mut total = 0_usize;
     let color = color.enabled();
     for input in &inputs(files) {
-        let Loaded { doc, .. } = match load_document(input, forced, &options) {
+        let Loaded { doc, format, .. } = match load_document(input, forced, &options) {
             Ok(loaded) => loaded,
             Err(code) => return code,
         };
+        if let Err(err) = validate_options(format, None, &options) {
+            return usage_error(&err);
+        }
         for id in match query::eval(&doc, &program) {
             Ok(ids) => ids,
             Err(err) => {

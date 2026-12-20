@@ -30,7 +30,7 @@ use crate::core::doc::{Doc, Lit, Node, NodeId, ScalarKind, Span, TokKind};
 use crate::core::error::{ParseError, RenderError};
 use crate::core::sink::Sink;
 use crate::formats::lexer::MAX_DEPTH;
-use crate::formats::{Format, ParseOpts, Sniff};
+use crate::formats::{Format, OptionSupport, ParseOpts, Sniff};
 use crate::render::{RenderOpts, Writer};
 
 /// The HTML format.
@@ -48,6 +48,14 @@ impl Format for Html {
 
     fn sniff(&self, head: &[u8]) -> Sniff {
         sniff_html(head)
+    }
+
+    fn options(&self) -> OptionSupport {
+        OptionSupport {
+            delim: false,
+            no_header: false,
+            root: true,
+        }
     }
 
     fn parse(&self, src: &str, _opts: &ParseOpts) -> Result<Doc, ParseError> {
@@ -729,8 +737,15 @@ mod tests {
 
     fn render(doc: &Doc, style: Style) -> String {
         let mut sink = PlainSink::new();
-        Html.render(doc, &RenderOpts { style }, &mut sink)
-            .expect("render");
+        Html.render(
+            doc,
+            &RenderOpts {
+                style,
+                ..Default::default()
+            },
+            &mut sink,
+        )
+        .expect("render");
         sink.into_string()
     }
 
